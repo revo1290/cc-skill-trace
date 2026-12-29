@@ -3,6 +3,7 @@ export type {
   InvocationSource,
   HookPayload,
   SessionLogEntry,
+  LogAttachment,
   RecordedVia,
   InvocationOutcome,
 } from "./core/types.js";
@@ -68,6 +69,20 @@ export type {
   CwdStat,
   StreakInfo,
 } from "./core/analyze.js";
+export {
+  extractAllSkillListings,
+  extractSkillListingsFromFile,
+  findUnusedSkills,
+  parseSkillListing,
+  suggestSkillOverrides,
+} from "./core/unused.js";
+export type {
+  FindUnusedOptions,
+  ListedSkill,
+  SkillListing,
+  UnusedSkill,
+  UnusedSkillsReport,
+} from "./core/unused.js";
 export { loadConfig, saveConfig, loadState, saveState } from "./core/config.js";
 export type { TraceConfig, TraceState } from "./core/config.js";
 export {
@@ -79,6 +94,7 @@ export {
   renderDiagnose,
   renderDiff,
   renderGroupBySession,
+  renderUnused,
   sortStats,
   vlen,
 } from "./cli/format.js";

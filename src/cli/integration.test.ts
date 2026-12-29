@@ -690,6 +690,78 @@ describe("scan --all-providers (#227)", () => {
   });
 });
 
+describe("unused", () => {
+  let root: string;
+  let env: NodeJS.ProcessEnv;
+
+  before(async () => {
+    root = await mkdtemp(join(tmpdir(), "cc-skill-trace-unused-cli-"));
+    const project = join(root, "projects", "fake-project");
+    await mkdir(join(root, "home"), { recursive: true });
+    await mkdir(project, { recursive: true });
+    await mkdir(join(root, "store"), { recursive: true });
+    env = {
+      ...process.env,
+      HOME: join(root, "home"),
+      USERPROFILE: join(root, "home"),
+      CC_STORE_DIR: join(root, "store"),
+      CC_PROJECTS_DIR: join(root, "projects"),
+      NO_COLOR: "1",
+    };
+    const base = { sessionId: "s1", cwd: "/repo", timestamp: "2026-12-01T10:00:00.000Z" };
+    await writeFile(join(project, "s1.jsonl"), jsonl([
+      { type: "user", message: { role: "user", content: "please commit" }, uuid: "u1", ...base },
+      {
+        type: "attachment", uuid: "a1", ...base,
+        attachment: {
+          type: "skill_listing", skillCount: 4, isInitial: true,
+          content: "- commit: Commits.\n- forked: Runs in a fork.\n- idle: Never used.\n- pp:gamma: Plugin skill.",
+          names: ["commit", "forked", "idle", "pp:gamma"],
+        },
+      },
+      {
+        type: "assistant", uuid: "b1", ...base,
+        message: { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Skill", input: { skill: "commit" } }] },
+      },
+    ]));
+    // Known only to the hook: `context: fork` skills can't be recognised in the logs.
+    await writeFile(join(root, "store", "events.jsonl"), jsonl([
+      { v: 3, id: "h1", timestamp: base.timestamp, sessionId: "s1", skillName: "forked", source: "user", cwd: "/repo", recordedVia: "hook" },
+    ]));
+  });
+
+  after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  function run(...args: string[]): string {
+    return execFileSync("node", ["--import", "tsx/esm", CLI_ENTRY, "unused", ...args], {
+      env, encoding: "utf-8", input: "", timeout: 15_000, stdio: ["pipe", "pipe", "ignore"],
+    });
+  }
+
+  it("combines session logs and the event store without writing to it", async () => {
+    const storeFile = join(root, "store", "events.jsonl");
+    const storeBefore = await readFile(storeFile, "utf-8");
+    const report = JSON.parse(run("--json"));
+    assert.deepEqual(report.neverFired.map((s) => s.name).sort(), ["idle", "pp:gamma"]);
+    assert.deepEqual(report.manualOnly.map((s) => s.name), ["forked"]);
+    assert.equal(await readFile(storeFile, "utf-8"), storeBefore);
+  });
+
+  it("--overrides prints a valid settings snippet", () => {
+    assert.deepEqual(JSON.parse(run("--overrides")), {
+      skillOverrides: { forked: "user-invocable-only", idle: "user-invocable-only" },
+    });
+  });
+
+  it("--since and --cwd narrow down the sessions", () => {
+    assert.equal(JSON.parse(run("--json", "--since", "2026-12-02")).sessions, 0);
+    assert.equal(JSON.parse(run("--json", "--cwd", "/elsewhere")).sessions, 0);
+    assert.equal(JSON.parse(run("--json", "--cwd", "/repo")).sessions, 1);
+  });
+});
+
 describe("merge command (#226)", () => {
   // Own sandbox, independent of the shared "CLI integration" store above —
   // merge reads its sources from explicit file paths, not CC_STORE_DIR.

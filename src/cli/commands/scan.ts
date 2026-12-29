@@ -23,7 +23,7 @@ import { parseDateOpt, parseProviderOpt, validateDateRange } from "../options.js
 import { fail, vlog } from "../ui.js";
 
 /** Render scan progress with percent, ETA and current file (#140). */
-function makeProgressRenderer(): (done: number, total: number, file?: string) => void {
+export function makeProgressRenderer(): (done: number, total: number, file?: string) => void {
   const startedAt = Date.now();
   let lastLen = 0;
   return (done, total, file) => {

@@ -9,6 +9,8 @@ import {
 } from "../core/analyze.js";
 import type { Period } from "../core/analyze.js";
 import type { SkillInvocationEvent } from "../core/types.js";
+import { skillNamespace } from "../core/unused.js";
+import type { UnusedSkill, UnusedSkillsReport } from "../core/unused.js";
 
 // ─── Render configuration (#143, #195) ───────────────────────────────────────
 
@@ -482,6 +484,147 @@ export function renderDiagnose(events: SkillInvocationEvent[]): string {
     }
     lines.push("");
   }
+  lines.push(hr("═"));
+  return lines.join("\n");
+}
+
+// ─── Unused skills view ──────────────────────────────────────────────────────
+
+/** Below this, "never fired" says more about the amount of data than about the skill. */
+const FEW_SESSIONS = 5;
+
+/** Compact token count: `~850`, `~8.6k`. */
+function fmtTokens(n: number): string {
+  return n >= 1000 ? `~${(n / 1000).toFixed(1)}k` : `~${n}`;
+}
+
+function plural(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+interface UnusedRow {
+  label: string;
+  tokens: number;
+  sessions: number;
+  lastListed: string;
+}
+
+/** One row per skill, or one for a whole plugin when none of its skills is ever used. */
+function unusedRows(report: UnusedSkillsReport): UnusedRow[] {
+  const toRow = (s: UnusedSkill): UnusedRow => ({ ...s, label: displayName(s.name) });
+  const rows: UnusedRow[] = [];
+  const byNamespace = new Map<string, UnusedSkill[]>();
+  for (const skill of report.neverFired) {
+    const namespace = skillNamespace(skill.name);
+    if (!namespace) rows.push(toRow(skill));
+    else byNamespace.set(namespace, [...(byNamespace.get(namespace) ?? []), skill]);
+  }
+  for (const [namespace, skills] of byNamespace) {
+    if (skills.length === 1 || !report.unusedPlugins.includes(namespace)) {
+      rows.push(...skills.map(toRow));
+      continue;
+    }
+    rows.push({
+      label: `${namespace}:* (${skills.length} skills)`,
+      tokens: skills.reduce((n, s) => n + s.tokens, 0),
+      sessions: Math.max(...skills.map((s) => s.sessions)),
+      lastListed: skills.reduce((max, s) => (s.lastListed > max ? s.lastListed : max), ""),
+    });
+  }
+  return rows.sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label));
+}
+
+/**
+ * Render the skills that take up context in every session without Claude ever
+ * invoking them, and how to stop listing them.
+ * @param report - Result of `findUnusedSkills`
+ * @returns Formatted terminal string with ANSI styling
+ */
+export function renderUnused(report: UnusedSkillsReport): string {
+  const lines: string[] = [];
+  lines.push(hr("═"));
+  lines.push(chalk.bold.white("  💤 cc-skill-trace ─ Skills that never fire"));
+  lines.push(hr("─"));
+  lines.push("");
+
+  const { latestSession: latest, neverFired, manualOnly } = report;
+  if (!latest) {
+    lines.push(chalk.gray("  No skill listings found in the session logs."));
+    lines.push(chalk.gray("  Claude Code records them since version 2.1.94."));
+    lines.push(chalk.gray("  If you passed --since or --cwd, try a wider range."));
+    lines.push("");
+    lines.push(hr("═"));
+    return lines.join("\n");
+  }
+
+  const pct = latest.tokens === 0 ? 0 : Math.round((latest.neverFiredTokens / latest.tokens) * 100);
+  lines.push(
+    `  Your latest session told Claude about ${chalk.bold.white(plural(latest.skills, "skill"))} ` +
+      chalk.gray(`(${fmtTokens(latest.tokens)} tokens of context)`)
+  );
+  lines.push(
+    `  ${chalk.bold.yellow(String(latest.neverFired))} of them never fired ` +
+      chalk.gray(`(${fmtTokens(latest.neverFiredTokens)} tokens, ${pct}%)`)
+  );
+  if (latest.truncatedInUse > 0) {
+    lines.push(
+      `  ${chalk.bold.yellow(plural(latest.truncatedInUse, "skill"))} you do use had the description cut short or left out`
+    );
+  }
+  lines.push(
+    chalk.gray(
+      `  Based on ${plural(report.sessions, "session")} since ${report.since?.slice(0, 10)}`
+    )
+  );
+  if (report.sessions < FEW_SESSIONS) {
+    lines.push(chalk.gray("  That is little to go on: check again once you have more sessions."));
+  }
+  lines.push("");
+
+  const table = (title: string, rows: UnusedRow[]) => {
+    if (rows.length === 0) return;
+    const width = Math.max(vlen(title), ...rows.map((r) => vlen(r.label)));
+    lines.push(
+      `  ${padRight(section(title), width)}${chalk.gray("  tokens  sessions  last listed")}`
+    );
+    for (const r of rows) {
+      lines.push(
+        `  ${padRight(chalk.yellow(r.label), width)}` +
+          `  ${chalk.white(fmtTokens(r.tokens).padStart(6))}` +
+          `  ${chalk.gray(String(r.sessions).padStart(8))}` +
+          `  ${chalk.gray(r.lastListed.slice(0, 10))}`
+      );
+    }
+    lines.push("");
+  };
+  table("Never fired", unusedRows(report));
+  table(
+    "Only run by you",
+    manualOnly.map((s) => ({ ...s, label: `/${s.name} (${s.userRuns}x)` }))
+  );
+
+  const all = [...neverFired, ...manualOnly];
+  if (all.length === 0) {
+    lines.push(
+      latest.neverFired === 0
+        ? chalk.green("  ✓ No unused skills.")
+        : chalk.gray("  None of them was listed in enough sessions yet (--min-sessions).")
+    );
+  } else {
+    lines.push(section("  Stop listing them"));
+    if (all.some((s) => !skillNamespace(s.name))) {
+      lines.push(
+        chalk.gray("  → name       /skills in Claude Code, or merge the settings printed by")
+      );
+      lines.push(
+        chalk.gray("               cc-skill-trace unused --overrides   (/name keeps working)")
+      );
+    }
+    if (all.some((s) => skillNamespace(s.name))) {
+      lines.push(chalk.gray("  → name:skill disable the plugin (/plugin) or MCP server (/mcp)"));
+    }
+  }
+  lines.push("");
   lines.push(hr("═"));
   return lines.join("\n");
 }

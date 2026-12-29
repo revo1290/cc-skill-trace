@@ -32,6 +32,7 @@ src/
 │   ├── store.ts      # Read/write events.jsonl, consistency checks, repair, deduplication
 │   ├── filter.ts     # EventFilter (--since/--skill/--grep etc.) and date/duration parsers
 │   ├── analyze.ts    # Auto-invocation diagnosis, period diffs, cost estimation, streak analysis
+│   ├── unused.ts     # Skills listed to the model but never invoked (`skill_listing` log entries vs events)
 │   ├── lock.ts       # Cross-process write lock for the event store
 │   ├── config.ts     # Read/write ~/.cc-skill-trace/{config.json,state.json}, getStoreDir()
 │   ├── event-id.ts   # Event IDs shared by hook and scan (tool_use id / slash_<prompt id>_<skill>)
@@ -65,6 +66,7 @@ src/
         ├── scan.ts     # scan (--resume/--watch/--dry-run), scanAndMerge shared logic
         ├── show.ts     # show (default command), replay
         ├── stats.ts    # stats / list-skills / diagnose / check
+        ├── unused.ts   # unused (read-only: scans the logs itself, never writes to the store)
         ├── export.ts   # export (json/csv/sql) / report / clear / prune / tag
         ├── capture.ts  # hook-capture (handle both Pre/PostToolUse here)
         └── completion.ts # completion (bash/zsh/fish)
@@ -109,6 +111,8 @@ Facts the parser and hooks depend on. Test fixtures that don't reproduce these s
 - **The Skill tool_result is only "Launching skill: X"**. The body is a separate `isMeta` entry linked by `sourceToolUseID`
 - **Subagents log to `<session>/subagents/**/*.jsonl`**, not to the main session file
 - **Skill text placeholders**: `$ARGUMENTS` is replaced before the model sees the skill; `{{args}}` is not a placeholder. The user's shell runs the block, and zsh (macOS default) doesn't word-split `$VAR`, so SKILL.md puts `$ARGUMENTS` straight into `set --`
+- **The skills the model is told about are logged as `attachment` entries of type `skill_listing`** (2.1.94+; 2.1.92 doesn't log them). `content` is the text the model sees; `names` exists in 2.1.200 but not in 2.1.140, and without it a `- word: …` bullet inside a description looks like a skill. Skills with `disable-model-invocation` aren't listed, subagents get a listing of their own, and skills discovered mid-session arrive in an extra listing
+- **`skillOverrides` in settings.json** (`on`/`name-only`/`user-invocable-only`/`off`) changes that listing from 2.1.129 on (2.1.128 ignores it), and never applies to plugin skills (still listed in 2.1.358 with an override set)
 - **`--fork-session` copies history** into a new file with the same `uuid`/tool_use ids/`turnPromptId` but a new `sessionId` and `promptId`
 - **Event IDs**: hook payloads carry `tool_use_id` and `prompt_id`, equal to the log's tool_use id and `turnPromptId`. Both sides derive the same event ID from them (`core/event-id.ts`)
 - **Never register a hook event name an older Claude Code may not know.** Up to at least 2.1.100, one unknown key under `hooks` (even with an empty array) makes Claude Code silently ignore the whole settings.json, including permission rules. `UserPromptExpansion` is therefore gated by `MIN_VERSION_FOR_EXPANSION_HOOK` (`cli/hooks.ts`), never written to shared project settings, and `uninstall` deletes emptied keys

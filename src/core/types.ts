@@ -35,6 +35,19 @@ export interface SessionMessage {
   timestamp?: string;
 }
 
+/**
+ * Context Claude Code injected outside a message. The one used here is
+ * `skill_listing` (logged since 2.1.94), which tells the model what skills exist:
+ * a session starts with a full listing, and skills found later follow in more.
+ */
+export interface LogAttachment {
+  type: string;
+  /** `skill_listing`: one `- name: description` entry per skill, as the model sees it. */
+  content?: unknown;
+  /** `skill_listing`: names of the listed skills (not in older logs). */
+  names?: string[];
+}
+
 /** One line in a Claude Code JSONL session file */
 export interface SessionLogEntry {
   type: "message" | "tool_result" | "summary";
@@ -67,6 +80,8 @@ export interface SessionLogEntry {
    * user slash command. Preferred over regex inference of `source` (#177).
    */
   user_invoked?: boolean;
+  /** Set on entries of type `attachment`, which have no `message`. */
+  attachment?: LogAttachment;
   costUSD?: number;
   usage?: {
     input_tokens: number;

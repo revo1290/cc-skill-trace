@@ -1,4 +1,4 @@
-import { mapWithLimit } from "../parser.js";
+import { mapWithLimit, scanConcurrency } from "../parser.js";
 import type { ExtractAllOptions } from "../parser.js";
 import type { SkillInvocationEvent } from "../types.js";
 import type { Provider } from "./types.js";
@@ -35,8 +35,7 @@ export async function extractAllInvocationsForProvider(
 
   const allEvents: SkillInvocationEvent[] = [];
   let done = 0;
-  const concurrency = Math.max(1, parseInt(process.env.CC_SCAN_CONCURRENCY ?? "8", 10) || 8);
-  await mapWithLimit(files, concurrency, async (file) => {
+  await mapWithLimit(files, scanConcurrency(), async (file) => {
     try {
       const events = await extractInvocationsFromFile(file, skills, opts);
       for (const ev of events) {
