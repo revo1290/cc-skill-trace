@@ -155,4 +155,4 @@ Commits and PR titles follow Conventional Commits; PRs are squash-merged, so the
 
 ### Where to add tests
 
-New core logic goes in the corresponding `*.test.ts` file (example: `core/filter.ts` → `core/filter.test.ts`). `scripts/run-tests.mjs` finds every `src/**/*.test.ts` by itself. End-to-end CLI behavior (real subprocess spawning, sandboxed `HOME`/`CC_STORE_DIR`/`CC_PROJECTS_DIR`) is consolidated in `cli/integration.test.ts`.
+New core logic goes in the corresponding `*.test.ts` file (example: `core/filter.ts` → `core/filter.test.ts`). `npm test` picks up every `src/**/*.test.ts` by glob. End-to-end CLI behavior (real subprocess spawning, sandboxed `HOME`/`CC_STORE_DIR`/`CC_PROJECTS_DIR`) is consolidated in `cli/integration.test.ts`.

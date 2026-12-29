@@ -10,7 +10,14 @@ import { ALL_PROVIDER_IDS, getProvider } from "../../core/providers/index.js";
 import { checkStore, readEvents, repairStore } from "../../core/store.js";
 import type { ProviderId } from "../../core/types.js";
 import { VERSION } from "../context.js";
-import { claudeCodeVersion, confirm, fail, isClaudeCodeRunning, vlog } from "../ui.js";
+import {
+  claudeCodeVersion,
+  confirm,
+  fail,
+  isClaudeCodeRunning,
+  isNewerVersion,
+  vlog,
+} from "../ui.js";
 import { parseProviderOpt } from "../options.js";
 import { writeSettingsAtomic } from "../atomic-write.js";
 import {
@@ -21,6 +28,7 @@ import {
 } from "../hooks.js";
 import { computeSkillMdStale, normalizeSkillMd, skillMdChanged } from "../skill-md.js";
 import type { ReadResult } from "../skill-md.js";
+import { MIN_NODE_VERSION } from "../version.js";
 
 // ─── Settings / skill helpers (shared with other commands) ───────────────────
 
@@ -465,9 +473,9 @@ async function runDoctor(opts: { checkStore?: boolean; fixStore?: boolean }): Pr
 
   if (!storeOnly) {
     // Node version
-    const major = parseInt(process.versions.node.split(".")[0] ?? "0", 10);
-    if (major >= 20) ok(`Node.js ${process.version} (>= 20)`);
-    else bad(`Node.js ${process.version} — requires >= 20`);
+    if (isNewerVersion(MIN_NODE_VERSION, process.version))
+      bad(`Node.js ${process.version} — requires >= ${MIN_NODE_VERSION}`);
+    else ok(`Node.js ${process.version} (>= ${MIN_NODE_VERSION})`);
 
     // settings.json
     const claudeVersion = claudeCodeVersion();

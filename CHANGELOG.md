@@ -12,9 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Re-run `cc-skill-trace install` to add the new slash-command hook, then run a full `cc-skill-trace scan` once (not `scan --resume`, which skips files it has already seen). The scan imports the invocations earlier versions missed and repairs the ones they recorded with an empty trigger or a wrong token count. Expect auto-trigger rates to drop: skills you ran yourself are now counted.
 
 ### Changed
-- **Breaking:** Node.js 20 or later is required; Node 18 is no longer supported. CI now covers Node 20, 22, 24 and 26
+- **Breaking:** Node.js 22.12 or later is required; Node 18 and 20 are no longer supported. CI now covers Node 22 (from 22.12.0), 24 and 26
 - `npm test` finds the test files itself; before, one missing from the list in `package.json` was silently skipped
-- Moved from commander 15 to 14: version 15 requires Node 22.12, so installing on the older versions we claimed to support was outside its supported range
 
 ### Added
 - Skills you run as `/name` are now captured live, through Claude Code's `UserPromptExpansion` hook. `install` only registers it in your global settings and only for Claude Code 2.1.110 or later: older versions (verified up to 2.1.100) silently ignore the *entire* `settings.json`, permission rules included, when it contains a hook event they don't know. Without the hook, `scan` still finds these invocations. `doctor` and `status` report its state
