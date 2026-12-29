@@ -48,3 +48,6 @@ export function resolveVersion(startDir: string): string {
 
   return firstValid ?? FALLBACK_VERSION;
 }
+
+/** Oldest supported Node.js version. Must match `engines.node` in package.json. */
+export const MIN_NODE_VERSION = "22.12.0";

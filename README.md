@@ -142,7 +142,7 @@ cc-skill-trace can capture skill invocations from three agent CLIs. Every comman
 
 | Provider | id | Confidence | Real-time (`hook-capture`) | Retroactive (`scan`) |
 |---|---|---|---|---|
-| Claude Code | `claude-code` | **stable** — documented `Skill` tool, PreToolUse/PostToolUse hooks | ✅ | ✅ |
+| Claude Code | `claude-code` | **stable** — documented `Skill` tool, PreToolUse/PostToolUse/UserPromptExpansion hooks | ✅ | ✅ |
 | OpenAI Codex CLI | `codex` | **best-effort** — no dedicated skill tool call; detected by matching tool-call arguments against installed `SKILL.md` paths (verified against real session logs) | ✅ (unverified live) | ✅ |
 | GitHub Copilot CLI | `copilot` | **best-effort** — built from public hook docs only, no local install was available to verify against | ✅ (unverified live) | ❌ (no documented session-log format) |
 
@@ -212,7 +212,7 @@ cc-skill-trace check --max-auto-rate 80  # CI gate: exit 1 if the threshold is e
 cc-skill-trace stats                     # daily activity, streaks, hour-of-day, top sessions/dirs
 cc-skill-trace stats --days 30 --limit 10
 cc-skill-trace stats --cost              # estimate injected-token cost (sonnet pricing)
-cc-skill-trace stats --cost opus
+cc-skill-trace stats --cost opus         # or haiku, fable
 ```
 
 ### Browser Report
@@ -335,7 +335,7 @@ cc-skill-trace completion zsh >> ~/.zshrc   # shell completion: bash | zsh | fis
                  └─────────────────┘                    └──────────────────┘      └──────────────────┘
 ```
 
-### 1. Real-time capture (Pre/PostToolUse hooks)
+### 1. Real-time capture (hooks)
 
 `cc-skill-trace install` adds the following to `~/.claude/settings.json`:
 
@@ -349,18 +349,24 @@ cc-skill-trace completion zsh >> ~/.zshrc   # shell completion: bash | zsh | fis
     "PostToolUse": [{
       "matcher": "Skill",
       "hooks": [{ "type": "command", "command": "cc-skill-trace hook-capture --post" }]
+    }],
+    "UserPromptExpansion": [{
+      "matcher": "*",
+      "hooks": [{ "type": "command", "command": "cc-skill-trace hook-capture" }]
     }]
   }
 }
 ```
 
-`PreToolUse` fires when a skill is invoked and appends an event to `~/.cc-skill-trace/events.jsonl`; `PostToolUse` fires when it finishes and records the outcome (`ok`/`error`) and duration. Both always return `{}` and **never block Claude Code** — any internal error is swallowed and logged only when `CC_DEBUG=1`.
+`PreToolUse` fires when Claude invokes a skill and appends an event to `~/.cc-skill-trace/events.jsonl`; `PostToolUse` fires when it finishes and records the outcome (`ok`/`error`) and duration. `UserPromptExpansion` fires when *you* run a skill as `/name`, which never goes through the `Skill` tool. All of them always return `{}` and **never block Claude Code** — any internal error is swallowed and logged only when `CC_DEBUG=1`.
+
+> **Note:** `UserPromptExpansion` is only registered globally (not with `--project`) and only for Claude Code 2.1.110 or later. Older versions ignore the whole `settings.json` when it names a hook event they don't know. If it is skipped, `scan` still finds the skills you ran as `/name`, except those with `context: fork`, which session logs don't identify as skills.
 
 > **Note:** Real-time events captured by `hook-capture` do not include `triggerMessage` (the preceding user message) unless you also run `cc-skill-trace scan` to backfill it from session logs.
 
 ### 2. Retroactive scan
 
-`~/.claude/projects/**/*.jsonl` session logs are parsed to extract past skill invocations, including the user message that preceded each one (the "trigger"). Scanned events are matched against already-captured hook events by session, skill, args and a time window, so backfilling never creates duplicates — instead, a match enriches the existing hook-captured event in place: a missing `triggerMessage` is filled in, and `source` is upgraded from `"claude"` to `"user"` when scan finds stronger evidence of an explicit invocation (e.g. an explicit `$SkillName` mention). Fields are only ever added, never overwritten or downgraded. Run `cc-skill-trace scan` periodically (or `scan --resume`) to keep real-time-captured events enriched.
+`~/.claude/projects/**/*.jsonl` session logs are parsed to extract past skill invocations, including those inside subagents, with the prompt that preceded each one (the "trigger"). Scanned events are matched against already-captured hook events by ID (falling back to session, skill, args and a time window), so backfilling never creates duplicates — instead, a match enriches the existing hook-captured event in place: a missing `triggerMessage`, `injectedTokens` or `gitBranch` is filled in, and `source` is upgraded from `"claude"` to `"user"` when scan finds stronger evidence of an explicit invocation (e.g. an explicit `$SkillName` mention). Real values are never overwritten or downgraded. Run `cc-skill-trace scan` periodically (or `scan --resume`) to keep real-time-captured events enriched.
 
 ### 3. Claude Code skill (`/skill-trace`)
 
@@ -475,7 +481,7 @@ Run `cc-skill-trace doctor --check-store`, then `cc-skill-trace doctor --fix-sto
 **Windows / WSL specifics**
 `report` opens the default browser via `cmd /c start` on native Windows and via `wslview`/PowerShell fallback under WSL. `which`-based checks in `SKILL.md` fall back to `where`. Settings writes are atomic via a temp-file rename, matching POSIX behavior as closely as Windows allows.
 
-**Platform compatibility**: tested in CI on Linux, macOS and Windows across Node 18/20/22 — see [`ci.yml`](.github/workflows/ci.yml).
+**Platform compatibility**: tested in CI on Linux, macOS and Windows across Node 22/24/26 (Linux runs all three, macOS and Windows the oldest and newest) — see [`ci.yml`](.github/workflows/ci.yml).
 
 ---
 
@@ -514,7 +520,7 @@ interface SkillInvocationEvent {
 
 ## Requirements
 
-- Node.js 18 or later (18/20/22 covered in CI)
+- Node.js 22.12 or later (22/24/26 covered in CI)
 - npm 9 or later
 - Claude Code (with skill support)
 

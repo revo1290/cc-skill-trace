@@ -45,6 +45,23 @@ export interface SessionLogEntry {
   uuid?: string;
   cwd?: string;
   gitBranch?: string;
+  /** Harness-injected context (skill bodies, caveats, …) rather than something the user typed. */
+  isMeta?: boolean;
+  /** Summary that replaces the history after a compaction. */
+  isCompactSummary?: boolean;
+  /** True for entries produced inside a subagent. */
+  isSidechain?: boolean;
+  /** Which subagent produced this entry. */
+  agentId?: string;
+  /** On an injected skill body: the `Skill` tool_use it belongs to. */
+  sourceToolUseID?: string;
+  /** On an injected skill body: the skill it came from (recent Claude Code versions). */
+  invokedSkill?: { name: string };
+  /**
+   * ID of the prompt that started this turn, equal to the `prompt_id` hooks
+   * receive. Unlike `promptId` it survives `--fork-session` unchanged.
+   */
+  turnPromptId?: string;
   /**
    * Entry-level flag set by Claude Code when the invocation was triggered by a
    * user slash command. Preferred over regex inference of `source` (#177).
@@ -114,7 +131,7 @@ export interface SkillInvocationEvent {
   recordedVia?: RecordedVia;
   /** User-assigned labels, e.g. "false-positive" (#127) */
   tags?: string[];
-  /** Invocation result reported by the PostToolUse hook (#144) */
+  /** Invocation result, from the PostToolUse hook (#144) or the logged tool result */
   outcome?: InvocationOutcome;
   /** Milliseconds between PreToolUse and PostToolUse hooks, when both fired (#144) */
   durationMs?: number;
@@ -122,10 +139,15 @@ export interface SkillInvocationEvent {
   provider?: ProviderId;
 }
 
-// ─── Hook stdin payload (PreToolUse / PostToolUse) ──────────────────────────
+// ─── Hook stdin payload (PreToolUse / PostToolUse / UserPromptExpansion) ────
 
 export interface HookPayload {
   session_id: string;
+  hook_event_name?: string;
+  /** ID of the user prompt being processed. */
+  prompt_id?: string;
+  /** Pre/PostToolUse only: ID of the tool call, identical to the one in the session log. */
+  tool_use_id?: string;
   tool_name: string;
   tool_input: {
     skill?: string;
@@ -138,4 +160,10 @@ export interface HookPayload {
   tool_response?: unknown;
   cwd?: string;
   git_branch?: string;
+  /** UserPromptExpansion only: "slash_command" for skills and custom commands. */
+  expansion_type?: string;
+  /** UserPromptExpansion only */
+  command_name?: string;
+  /** UserPromptExpansion only */
+  command_args?: string;
 }

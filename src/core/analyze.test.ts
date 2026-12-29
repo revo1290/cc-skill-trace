@@ -183,4 +183,11 @@ describe("estimateCost (#49)", () => {
     assert.equal(sonnet.totalInjectedTokens, 2_000_000);
     assert.ok(opus.estimatedUSD > sonnet.estimatedUSD);
   });
+
+  it("finds the model family in a full model ID and falls back to sonnet", () => {
+    const familyOf = (model: string) => estimateCost([makeEvent()], model).model;
+    assert.equal(familyOf("claude-haiku-5-5"), "haiku");
+    assert.equal(familyOf("Fable"), "fable");
+    assert.equal(familyOf("something-else"), "sonnet");
+  });
 });

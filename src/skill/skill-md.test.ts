@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -51,29 +52,30 @@ describe("SKILL.md install check", () => {
 // #82: /skill-trace should pass user-provided arguments through to the CLI
 // instead of always running the fixed `-n 15` command.
 describe("SKILL.md argument passthrough (#82)", () => {
-  it("references the {{args}} placeholder", () => {
-    assert.match(
-      bashBlock,
-      /\{\{args\}\}/,
-      "expected the bash block to read Claude Code's {{args}} placeholder"
-    );
+  it("uses Claude Code's $ARGUMENTS placeholder", () => {
+    assert.match(bashBlock, /\$ARGUMENTS/);
+    assert.doesNotMatch(bashBlock, /\{\{args\}\}/, "{{args}} is not a Claude Code placeholder");
   });
 
-  it("falls back to the default `-n 15` command when no args are given", () => {
-    assert.match(
-      bashBlock,
-      /cc-skill-trace show --scan --terse -n 15/,
-      "expected the empty-args branch to keep the previous default behavior"
-    );
-  });
-
-  it("passes non-empty args through to `cc-skill-trace show --scan --terse`", () => {
-    assert.match(
-      bashBlock,
-      /cc-skill-trace show --scan --terse \$ARGS/,
-      "expected user-supplied args to be forwarded to the show command"
-    );
-  });
+  // Runs the block for real, with shell functions standing in for the CLI. zsh (the macOS default)
+  // doesn't split unquoted variables, so passing the arguments through one breaks there.
+  const STUBS = "which() { :; }\ncc-skill-trace() { printf '%s\\n' \"$@\"; }\n";
+  const shells = ["bash", "zsh"].filter(
+    (sh) => process.platform !== "win32" && spawnSync(sh, ["-c", "exit 0"]).status === 0
+  );
+  for (const shell of shells) {
+    it(`passes arguments to the CLI word by word (${shell})`, () => {
+      const run = (args: string) => {
+        // Claude Code replaces $ARGUMENTS in the skill text before the model sees it.
+        const script = STUBS + bashBlock.replaceAll("$ARGUMENTS", () => args);
+        return spawnSync(shell, ["-c", script], { encoding: "utf-8" }).stdout.trim().split("\n");
+      };
+      const base = ["show", "--scan", "--terse"];
+      assert.deepEqual(run(""), [...base, "-n", "15"]);
+      assert.deepEqual(run("--skill pdf"), [...base, "--skill", "pdf"]);
+      assert.deepEqual(run('--grep "two words" -n 5'), [...base, "--grep", "two words", "-n", "5"]);
+    });
+  }
 
   it("keeps the not-installed check as an exit-0 no-op regardless of args (never blocks Claude Code)", () => {
     assert.match(

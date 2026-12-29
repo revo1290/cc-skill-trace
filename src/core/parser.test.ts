@@ -272,6 +272,179 @@ describe("extractInvocationsFromFile", () => {
   });
 });
 
+// Entry shapes below are trimmed copies of what Claude Code actually writes
+// (2.1.358 unless noted), not the simplified ones used above.
+describe("extractInvocationsFromFile on real Claude Code log shapes", () => {
+  let dir: string;
+  const T0 = "2026-01-01T00:00:00.000Z";
+  const T1 = "2026-01-01T00:00:01.000Z";
+  const BODY = `Base directory for this skill: /repo/.claude/skills/pdf\n\n${"word ".repeat(200)}`;
+
+  const user = (content: unknown, extra: object = {}) => ({
+    type: "user", uuid: "u-1", timestamp: T0, sessionId: "s", isSidechain: false,
+    message: { role: "user", content }, ...extra,
+  });
+  const call = (name: string, id: string, input: object, extra: object = {}) => ({
+    type: "assistant", timestamp: T1, sessionId: "s", isSidechain: false,
+    message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] }, ...extra,
+  });
+  const result = (id: string, content: string, is_error?: boolean) =>
+    user([{ type: "tool_result", tool_use_id: id, content, is_error }]);
+  const body = (extra: object = {}) =>
+    user([{ type: "text", text: BODY }], { isMeta: true, ...extra });
+  const slash = (name: string, args = "", extra: object = {}) =>
+    user(
+      `<command-message>${name}</command-message>\n<command-name>/${name}</command-name>\n<command-args>${args}</command-args>`,
+      extra
+    );
+  const attachment = { type: "attachment", timestamp: T0, sessionId: "s" };
+
+  let n = 0;
+  async function extract(entries: object[]) {
+    const file = join(dir, `real-${n++}.jsonl`);
+    await writeFile(file, jsonl(entries));
+    return extractInvocationsFromFile(file);
+  }
+
+  before(async () => {
+    dir = await mkdtemp(join(tmpdir(), "cc-skill-trace-real-logs-"));
+  });
+  after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("finds the prompt behind tool results and injected skill bodies", async () => {
+    const events = await extract([
+      user("run the tests, then make a pdf"),
+      call("Bash", "toolu_1", { command: "npm test" }),
+      result("toolu_1", "ok"),
+      call("Skill", "toolu_2", { skill: "pdf" }),
+      result("toolu_2", "Launching skill: pdf"),
+      body({ sourceToolUseID: "toolu_2" }),
+      user("<local-command-stdout>noise</local-command-stdout>"),
+      call("Skill", "toolu_3", { skill: "commit" }),
+    ]);
+    assert.deepEqual(
+      events.map((e) => [e.skillName, e.source, e.triggerMessage]),
+      [
+        ["pdf", "claude", "run the tests, then make a pdf"],
+        ["commit", "claude", "run the tests, then make a pdf"],
+      ]
+    );
+  });
+
+  it("measures injectedTokens on the skill body, not on the launch notice", async () => {
+    const [ev] = await extract([
+      user("make a pdf"),
+      call("Skill", "toolu_1", { skill: "pdf" }),
+      result("toolu_1", "Launching skill: pdf"),
+      attachment,
+      body({ sourceToolUseID: "toolu_1" }),
+    ]);
+    assert.ok((ev.injectedTokens ?? 0) > 200, `got ${ev.injectedTokens}`);
+    assert.equal(ev.outcome, "ok");
+  });
+
+  it("leaves injectedTokens unset when only the launch notice was logged", async () => {
+    const [ev] = await extract([
+      user("make a pdf"),
+      call("Skill", "toolu_1", { skill: "pdf" }),
+      result("toolu_1", "Launching skill: pdf"),
+    ]);
+    assert.equal(ev.injectedTokens, undefined);
+  });
+
+  it("records a failed Skill call as an error without charging it tokens", async () => {
+    const [ev] = await extract([
+      user("use the nope skill"),
+      call("Skill", "toolu_1", { skill: "nope" }),
+      result("toolu_1", "<tool_use_error>Unknown skill: nope</tool_use_error>", true),
+    ]);
+    assert.equal(ev.outcome, "error");
+    assert.equal(ev.injectedTokens, undefined);
+  });
+
+  it("records a skill the user ran as a slash command, which has no Skill tool call", async () => {
+    const events = await extract([
+      slash("pdf", "rotate a.pdf", { turnPromptId: "prompt-1", cwd: "/repo", gitBranch: "main" }),
+      attachment,
+      body({ invokedSkill: { name: "tools:pdf" } }),
+    ]);
+    assert.equal(events.length, 1);
+    const [ev] = events;
+    assert.equal(ev.id, "slash_prompt-1_tools:pdf");
+    assert.equal(ev.source, "user");
+    assert.equal(ev.skillName, "tools:pdf", "the resolved name wins over what was typed");
+    assert.equal(ev.skillArgs, "rotate a.pdf");
+    assert.equal(ev.triggerMessage, "/pdf rotate a.pdf");
+    assert.ok((ev.injectedTokens ?? 0) > 200);
+    assert.equal(ev.gitBranch, "main");
+  });
+
+  it("understands the 2.0.x slash-command format", async () => {
+    const [ev] = await extract([
+      user(
+        '<command-message>The "pdf" skill is running</command-message>\n<command-name>pdf</command-name>\n<command-args>x</command-args>'
+      ),
+      body(),
+    ]);
+    assert.equal(ev.id, "slash_u-1_pdf");
+    assert.equal(ev.skillName, "pdf");
+    assert.equal(ev.source, "user");
+  });
+
+  it("ignores built-in slash commands, which inject no skill body", async () => {
+    const events = await extract([
+      slash("clear"),
+      user("<local-command-stdout></local-command-stdout>"),
+      slash("model", "opus"),
+      user("Caveat: generated by local commands", { isMeta: true }),
+      user("hello"),
+      body(), // belongs to nothing: a real prompt came first
+    ]);
+    assert.deepEqual(events, []);
+  });
+
+  it("does not take a trigger from another thread logged in the same file", async () => {
+    const [ev] = await extract([
+      user("the real question"),
+      user("a subagent's prompt", { isSidechain: true, agentId: "a1" }),
+      call("Skill", "toolu_1", { skill: "pdf" }),
+    ]);
+    assert.equal(ev.triggerMessage, "the real question");
+  });
+
+  it("scans subagent logs, scoped by session when asked", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cc-skill-trace-subagents-"));
+    const prev = process.env.CC_PROJECTS_DIR;
+    process.env.CC_PROJECTS_DIR = root;
+    try {
+      for (const id of ["s1", "s2"]) {
+        const sub = join(root, "proj", id, "subagents", "workflows", "w1");
+        await mkdir(sub, { recursive: true });
+        await mkdir(join(root, "proj", id, "tool-results"), { recursive: true });
+        await writeFile(join(root, "proj", `${id}.jsonl`), jsonl([user("hi", { sessionId: id })]));
+        const thread = { sessionId: id, isSidechain: true, agentId: "a1" };
+        await writeFile(
+          join(sub, "agent-a1.jsonl"),
+          jsonl([user("use pdf", thread), call("Skill", `toolu_${id}`, { skill: "pdf" }, thread)])
+        );
+      }
+      assert.deepEqual(
+        (await extractAllInvocations()).map((e) => e.id).sort(),
+        ["toolu_s1", "toolu_s2"]
+      );
+      const scoped = await extractAllInvocations({ sessionId: "s2" });
+      assert.deepEqual(scoped.map((e) => [e.sessionId, e.triggerMessage]), [["s2", "use pdf"]]);
+      assert.equal((await listSessionFiles("s2")).length, 2);
+    } finally {
+      if (prev === undefined) delete process.env.CC_PROJECTS_DIR;
+      else process.env.CC_PROJECTS_DIR = prev;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("mapWithLimit (#138)", () => {
   it("resolves results in input order regardless of completion order", async () => {
     const items = [30, 10, 20];

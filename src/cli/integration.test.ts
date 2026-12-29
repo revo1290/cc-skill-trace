@@ -7,9 +7,11 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile, readFile, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Resolved up front so subprocesses can run from another cwd.
+const TSX = import.meta.resolve("tsx/esm");
 const CLI_ENTRY = fileURLToPath(new URL("./index.ts", import.meta.url));
 
 function jsonl(entries: object[]): string {
@@ -224,6 +226,122 @@ describe("CLI integration", () => {
   });
 });
 
+describe("slash-command capture (UserPromptExpansion)", () => {
+  let root: string;
+  let env: NodeJS.ProcessEnv;
+  let settingsPath: string;
+
+  before(async () => {
+    root = await mkdtemp(join(tmpdir(), "cc-skill-trace-slash-test-"));
+    settingsPath = join(root, ".claude", "settings.json");
+    await mkdir(join(root, "bin"), { recursive: true });
+    await mkdir(join(root, "projects", "p"), { recursive: true });
+    env = {
+      ...process.env,
+      HOME: root,
+      USERPROFILE: root,
+      CC_STORE_DIR: join(root, "store"),
+      CC_PROJECTS_DIR: join(root, "projects"),
+      NO_COLOR: "1",
+    };
+    // Windows spells it "Path"; assigning a second key would leave both.
+    const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+    env[pathKey] = `${join(root, "bin")}${delimiter}${env[pathKey]}`;
+  });
+
+  after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  /** Put a `claude` that only knows how to print its version first on PATH. */
+  async function fakeClaude(version: string) {
+    await writeFile(join(root, "bin", "claude"), `#!/bin/sh\necho "${version} (Claude Code)"\n`, { mode: 0o755 });
+    await writeFile(join(root, "bin", "claude.cmd"), `@echo ${version} (Claude Code)\r\n`);
+  }
+
+  function run(args: string[], input = "", cwd?: string): string {
+    return execFileSync("node", ["--import", TSX, CLI_ENTRY, ...args], {
+      env, cwd, encoding: "utf-8", input, timeout: 15_000,
+    });
+  }
+
+  const hooks = async () => JSON.parse(await readFile(settingsPath, "utf-8")).hooks;
+
+  it("never writes the hook for a Claude Code version that would drop the whole settings file", async () => {
+    await fakeClaude("2.1.100");
+    const out = run(["install"]);
+    assert.ok(out.includes("Skipped the UserPromptExpansion hook"));
+    assert.deepEqual(Object.keys(await hooks()).sort(), ["PostToolUse", "PreToolUse"]);
+    run(["install", "--check"]); // complete for this version — throws otherwise
+  });
+
+  it("adds it on re-install once Claude Code supports it, and doctor points that out", async () => {
+    await fakeClaude("2.1.110");
+    assert.ok(run(["doctor"]).includes("UserPromptExpansion hook not registered"));
+    assert.throws(() => run(["install", "--check"]));
+    run(["install"]);
+    assert.equal((await hooks()).UserPromptExpansion.length, 1);
+    run(["install", "--check"]);
+  });
+
+  it("doctor fails if Claude Code is then downgraded, and uninstall leaves no trace of the key", async () => {
+    await fakeClaude("2.1.63");
+    assert.throws(
+      () => run(["doctor"]),
+      (err: { stdout?: string }) => Boolean(err.stdout?.includes("ignore all of"))
+    );
+    run(["uninstall", "--force"]);
+    assert.ok(!("UserPromptExpansion" in (await hooks())));
+  });
+
+  it("never writes it to shared project settings", async () => {
+    await fakeClaude("2.1.358");
+    const cwd = join(root, "projects", "p");
+    run(["install", "--project"], "", cwd);
+    const settings = JSON.parse(await readFile(join(cwd, ".claude", "settings.json"), "utf-8"));
+    assert.ok(!("UserPromptExpansion" in settings.hooks));
+  });
+
+  it("captures a slash command and the tool calls after it, and scan recognises them by ID", async () => {
+    const common = { session_id: "s", cwd: "/repo", prompt_id: "p1" };
+    run(["hook-capture"], JSON.stringify({
+      ...common, hook_event_name: "UserPromptExpansion", expansion_type: "slash_command",
+      command_name: "pdf", command_args: "a.pdf",
+    }));
+    run(["hook-capture"], JSON.stringify({
+      ...common, hook_event_name: "UserPromptExpansion", expansion_type: "mcp_prompt", command_name: "mcp",
+    }));
+    const tool = { ...common, tool_name: "Skill", tool_input: { skill: "pdf", args: "a.pdf" }, tool_use_id: "toolu_1" };
+    run(["hook-capture"], JSON.stringify({ ...tool, hook_event_name: "PreToolUse" }));
+    run(["hook-capture", "--post"], JSON.stringify({
+      ...tool, hook_event_name: "PostToolUse", tool_response: { success: false },
+    }));
+
+    const show = () => JSON.parse(run(["show", "--json"]));
+    const summary = (events: Array<Record<string, unknown>>) =>
+      events.map((e) => [e.id, e.source, e.outcome]).sort();
+    const expected = [["slash_p1_pdf", "user", undefined], ["toolu_1", "claude", "error"]];
+    assert.deepEqual(summary(show()), expected);
+
+    // Same invocations in the session log, hours off the hook's clock: only the IDs can match them.
+    const at = { timestamp: "2026-01-01T00:00:00.000Z", sessionId: "s", gitBranch: "main" };
+    await writeFile(join(root, "projects", "p", "s.jsonl"), jsonl([
+      { ...at, type: "user", uuid: "u1", turnPromptId: "p1", message: { role: "user", content: "<command-name>/pdf</command-name>\n<command-args>a.pdf</command-args>" } },
+      { ...at, type: "user", isMeta: true, invokedSkill: { name: "pdf" }, message: { role: "user", content: [{ type: "text", text: "body" }] } },
+      { ...at, type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "Skill", input: { skill: "pdf", args: "a.pdf" } }] } },
+    ]));
+    assert.ok(run(["scan"]).includes("Imported 0 new invocations (2 already stored), enriched 2 existing"));
+    const events = show();
+    assert.ok(events.every((e: { gitBranch?: string; triggerMessage?: string }) =>
+      e.gitBranch === "main" && e.triggerMessage === "/pdf a.pdf"));
+
+    // The published schema forbids unknown properties, so it has to list every field we write.
+    const schemaUrl = new URL("../../schemas/skill-invocation-event.schema.json", import.meta.url);
+    const { properties } = JSON.parse(await readFile(schemaUrl, "utf-8"));
+    for (const key of events.flatMap(Object.keys)) assert.ok(key in properties, `schema lacks "${key}"`);
+  });
+});
+
 describe("hook-capture cross-process concurrency (#161)", () => {
   // appendEvent uses fs.appendFile (O_APPEND), which POSIX guarantees is
   // atomic for writes below PIPE_BUF — this stress test spawns many real
@@ -260,6 +378,35 @@ describe("hook-capture cross-process concurrency (#161)", () => {
     const sessions = new Set(parsed.map((e) => e.sessionId));
     assert.equal(sessions.size, N, "each event must be distinct — no duplicates or overwrites");
 
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Recording an outcome rewrites the file, so it used to drop events and outcomes
+  // that other hook processes wrote between its read and its rename.
+  it("loses nothing when PreToolUse and PostToolUse hooks run at the same time", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cc-skill-trace-concurrency-test-"));
+    const env = { ...process.env, CC_STORE_DIR: root, NO_COLOR: "1" };
+    const N = 8;
+    const hook = (id: number, ...args: string[]) =>
+      new Promise<void>((resolvePromise, reject) => {
+        const child = spawn("node", ["--import", "tsx/esm", CLI_ENTRY, "hook-capture", ...args], { env });
+        child.stdin.end(JSON.stringify({
+          session_id: "s", tool_name: "Skill", tool_input: { skill: `k${id}` }, tool_use_id: `toolu_${id}`,
+        }));
+        child.on("error", reject);
+        child.on("exit", (code) => (code === 0 ? resolvePromise() : reject(new Error(`exit ${code}`))));
+      });
+    const ids = Array.from({ length: N }, (_, i) => i);
+    const seed = ids.map((i) => JSON.stringify({
+      id: `toolu_${i}`, timestamp: new Date().toISOString(), sessionId: "s", skillName: `k${i}`, source: "claude",
+    }));
+    await writeFile(join(root, "events.jsonl"), `${seed.join("\n")}\n`);
+
+    await Promise.all(ids.flatMap((i) => [hook(i, "--post"), hook(i + N)]));
+
+    const events = (await readFile(join(root, "events.jsonl"), "utf-8")).trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(new Set(events.map((e) => e.id)).size, 2 * N, "every event must survive");
+    assert.equal(events.filter((e) => e.outcome === "ok").length, N, "every outcome must survive");
     await rm(root, { recursive: true, force: true });
   });
 });

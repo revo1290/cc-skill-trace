@@ -342,7 +342,7 @@ export function renderStats(events: SkillInvocationEvent[], opts: RenderStatsOpt
  * Render an injected-token cost estimate dashboard showing per-skill token usage and estimated USD cost.
  * Only events with measured injectedTokens are included in the estimate.
  * @param events - Events to analyze for cost estimation
- * @param model - Model name to determine pricing ("sonnet", "opus", "haiku"; default "sonnet")
+ * @param model - Model name to determine pricing ("sonnet", "opus", "haiku", "fable"; default "sonnet")
  * @returns Formatted terminal string with ANSI styling
  */
 export function renderCost(events: SkillInvocationEvent[], model = "sonnet"): string {

@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 10
     strategy:
       matrix:
-        node-version: [18, 20, 22]
+        node-version: ["22.12.0", 22, 24, 26] # 22.12.0 is the minimum in package.json
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -44,20 +44,21 @@ jobs:
   # the filesystem (paths, line endings, settings.json), so Linux-only CI
   # cannot catch platform-specific regressions (#176).
   cross-platform:
-    name: Cross-platform (${{ matrix.os }})
+    name: Cross-platform (${{ matrix.os }}, Node ${{ matrix.node-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
+        node-version: ["22.12.0", 26] # oldest and newest supported
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 20
+          node-version: ${{ matrix.node-version }}
           cache: npm
 
       - run: npm ci
@@ -73,22 +74,18 @@ jobs:
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
       - run: npm run build
-      # Node's built-in coverage reporter (stable since Node 20) — no extra
+      # Node's built-in coverage reporter — no extra
       # dependency needed. Enforces a floor so coverage can't silently regress (#62, #151).
       - name: Run tests with coverage
         run: |
-          UNIT_TESTS=$(find src -name '*.test.ts' ! -name 'integration.test.ts' | sort)
-          # --test-coverage-exclude requires a newer Node point release than
-          # actions/setup-node's `20` resolves to in some CI images; the
-          # unfiltered summary (test files included) is good enough for a
-          # floor check and avoids depending on that flag being present.
           node --import tsx/esm --experimental-test-coverage \
-            --test $UNIT_TESTS | tee coverage-output.txt
+            --test-coverage-exclude='**/*.test.ts' \
+            --test 'src/**/!(integration).test.ts' | tee coverage-output.txt
       - name: Enforce coverage floor
         run: |
           node -e '
@@ -114,7 +111,7 @@ jobs:
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
@@ -150,7 +147,7 @@ jobs:
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
@@ -166,7 +163,7 @@ jobs:
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci

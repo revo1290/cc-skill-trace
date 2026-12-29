@@ -1,6 +1,7 @@
 import type { Command } from "commander";
 import { getConfig } from "../context.js";
 import { getProvider } from "../../core/providers/index.js";
+import { idsConflict, isSlashEventId, slashEventId } from "../../core/event-id.js";
 import { appendEvent, readEvents, readLastEvent, updateEvent } from "../../core/store.js";
 import type { HookPayload, ProviderId, SkillInvocationEvent } from "../../core/types.js";
 import { postWebhook } from "../ui.js";
@@ -85,6 +86,8 @@ function resolveHookProviderId(raw: string | undefined, dbg: (m: string) => void
 // against a live hook firing (#v3-multi-provider).
 
 interface ParsedPre {
+  /** Stable event ID, when the payload carries one (see core/event-id.ts). */
+  id?: string;
   sessionId: string;
   skillName: string;
   skillArgs?: string;
@@ -94,14 +97,35 @@ interface ParsedPre {
 }
 
 interface ParsedPost {
+  /** ID of the event this result belongs to, when the payload carries one. */
+  id?: string;
   sessionId: string;
   skillName: string;
   isError: boolean;
 }
 
+/**
+ * A skill the user runs as `/name` is expanded straight into the prompt and
+ * never reaches the `Skill` tool, so PreToolUse stays silent; only
+ * UserPromptExpansion reports it. Built-in commands (`/clear`, …) don't fire it.
+ */
+function parseClaudeCodeExpansion(payload: HookPayload): ParsedPre | undefined {
+  if (payload.expansion_type !== "slash_command" || !payload.command_name) return undefined;
+  return {
+    id: payload.prompt_id && slashEventId(payload.command_name, payload.prompt_id, ""),
+    sessionId: payload.session_id ?? "unknown",
+    skillName: payload.command_name,
+    skillArgs: payload.command_args?.trim() || undefined,
+    isUserInvoked: true,
+    cwd: payload.cwd,
+  };
+}
+
 function parseClaudeCodePre(payload: HookPayload): ParsedPre | undefined {
+  if (payload.hook_event_name === "UserPromptExpansion") return parseClaudeCodeExpansion(payload);
   if (payload.tool_name !== "Skill" || !payload.tool_input?.skill) return undefined;
   return {
+    id: payload.tool_use_id,
     sessionId: payload.session_id ?? "unknown",
     skillName: String(payload.tool_input.skill),
     skillArgs: payload.tool_input.args ? String(payload.tool_input.args) : undefined,
@@ -113,11 +137,12 @@ function parseClaudeCodePre(payload: HookPayload): ParsedPre | undefined {
 
 function parseClaudeCodePost(payload: HookPayload): ParsedPost | undefined {
   if (payload.tool_name !== "Skill" || !payload.tool_input?.skill) return undefined;
-  const response = payload.tool_response as { is_error?: boolean } | undefined;
+  const response = payload.tool_response as { is_error?: boolean; success?: boolean } | undefined;
   return {
+    id: payload.tool_use_id,
     sessionId: payload.session_id ?? "unknown",
     skillName: String(payload.tool_input.skill),
-    isError: response?.is_error === true,
+    isError: response?.is_error === true || response?.success === false,
   };
 }
 
@@ -244,7 +269,7 @@ async function handlePre(
 ): Promise<void> {
   const { randomUUID } = await import("node:crypto");
   const event: SkillInvocationEvent = {
-    id: randomUUID(),
+    id: parsed.id ?? randomUUID(),
     timestamp: new Date().toISOString(),
     sessionId: parsed.sessionId,
     skillName: parsed.skillName,
@@ -257,13 +282,15 @@ async function handlePre(
   };
 
   // 1-second dedup window: the agent CLI may fire the hook twice for retried
-  // tool calls; identical skill+session within the window is one invocation (#70).
+  // tool calls; identical skill+session within the window is one invocation (#70),
+  // unless the IDs say otherwise.
   const last = await readLastEvent().catch(() => undefined);
   if (
     last &&
     last.sessionId === event.sessionId &&
     last.skillName === event.skillName &&
     last.source === event.source &&
+    !idsConflict(last.id, event.id) &&
     Math.abs(Date.parse(event.timestamp) - Date.parse(last.timestamp)) < DEDUP_WINDOW_MS
   ) {
     dbg("duplicate event within dedup window, skipping");
@@ -307,9 +334,16 @@ async function handlePost(
     skill: parsed.skillName,
     provider,
   });
-  const open = [...candidates]
-    .reverse()
-    .find((ev) => ev.outcome == null && now - Date.parse(ev.timestamp) < 10 * 60 * 1000);
+  const open =
+    candidates.find((ev) => ev.id === parsed.id) ??
+    [...candidates]
+      .reverse()
+      .find(
+        (ev) =>
+          ev.outcome == null &&
+          !isSlashEventId(ev.id) &&
+          now - Date.parse(ev.timestamp) < 10 * 60 * 1000
+      );
   if (!open) {
     dbg("no open event found for PostToolUse payload, ignoring");
     return;
@@ -328,7 +362,9 @@ async function handlePost(
 export function registerCaptureCommand(program: Command): void {
   program
     .command("hook-capture", { hidden: true })
-    .description("Internal: receives PreToolUse/PostToolUse hook payload via stdin")
+    .description(
+      "Internal: receives PreToolUse/PostToolUse/UserPromptExpansion hook payload via stdin"
+    )
     .option("--post", "Treat the payload as PostToolUse and record the outcome (#144)")
     .option(
       "--provider <id>",

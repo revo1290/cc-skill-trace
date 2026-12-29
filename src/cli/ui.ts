@@ -1,4 +1,4 @@
-import { execFileSync, execFile } from "node:child_process";
+import { execFileSync, execFile, execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { release } from "node:os";
 import { createInterface } from "node:readline";
@@ -119,9 +119,29 @@ export function isClaudeCodeRunning(): boolean {
   }
 }
 
+/**
+ * Version of the `claude` binary on PATH, or undefined when it can't be
+ * determined (not installed, IDE-only install, …).
+ */
+export function claudeCodeVersion(): string | undefined {
+  try {
+    // execSync, not execFileSync: on Windows npm installs a `claude.cmd` shim,
+    // which only resolves through a shell.
+    const out = execSync("claude --version", {
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+      encoding: "utf-8",
+    });
+    return /\d+\.\d+\.\d+/.exec(out)?.[0];
+  } catch {
+    return undefined;
+  }
+}
+
 // ─── Update notification (#81) ───────────────────────────────────────────────
 
-function isNewerVersion(candidate: string, current: string): boolean {
+/** Is dotted version `candidate` strictly newer than `current`? */
+export function isNewerVersion(candidate: string, current: string): boolean {
   const parse = (v: string) =>
     v
       .replace(/^v/, "")

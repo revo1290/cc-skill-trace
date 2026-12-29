@@ -13,6 +13,8 @@ export {
   clearEvents,
   pruneEvents,
   updateEvent,
+  updateEvents,
+  mergeScannedEvents,
   mergeStores,
   mergeEventSources,
   readEventSource,
@@ -25,7 +27,13 @@ export {
   STORE_DIR,
   EVENTS_FILE,
 } from "./core/store.js";
-export type { ReadEventsOptions, StoreCheckResult, BackupResult } from "./core/store.js";
+export type {
+  ReadEventsOptions,
+  StoreCheckResult,
+  BackupResult,
+  EventEnrichment,
+  MergeResult,
+} from "./core/store.js";
 export {
   extractAllInvocations,
   extractInvocationsFromFile,

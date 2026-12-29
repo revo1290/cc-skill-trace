@@ -32,7 +32,9 @@ src/
 │   ├── store.ts      # Read/write events.jsonl, consistency checks, repair, deduplication
 │   ├── filter.ts     # EventFilter (--since/--skill/--grep etc.) and date/duration parsers
 │   ├── analyze.ts    # Auto-invocation diagnosis, period diffs, cost estimation, streak analysis
+│   ├── lock.ts       # Cross-process write lock for the event store
 │   ├── config.ts     # Read/write ~/.cc-skill-trace/{config.json,state.json}, getStoreDir()
+│   ├── event-id.ts   # Event IDs shared by hook and scan (tool_use id / slash_<prompt id>_<skill>)
 │   ├── utils.ts      # Small utility helpers like expandTilde
 │   └── providers/    # Multi-provider CLI support (#v3-multi-provider)
 │       ├── types.ts        # Provider interface, SkillDef, ProviderConfidence
@@ -70,14 +72,14 @@ src/
 
 ### Data flow
 
-1. `cc-skill-trace install` → Register PreToolUse + PostToolUse hooks in `~/.claude/settings.json` + copy `~/.claude/skills/skill-trace/SKILL.md`
+1. `cc-skill-trace install` → Register PreToolUse + PostToolUse (+ UserPromptExpansion where safe, see below) hooks in `~/.claude/settings.json` + copy `~/.claude/skills/skill-trace/SKILL.md`
 2. During Claude Code session, Skill tool is invoked → PreToolUse hook → `hook-capture` subprocess runs and appends event
 3. When Skill tool completes → PostToolUse hook → `hook-capture --post` appends outcome/durationMs to same event
 4. `hook-capture` always returns `{}` (non-blocking). stdin read has timeout and size limits
 5. `cc-skill-trace show` → Read events.jsonl and display **terminal dashboard**
 6. `/skill-trace` (inside Claude Code) → Claude follows SKILL.md instructions and runs `cc-skill-trace show --scan --terse`, then explains the results
 7. `cc-skill-trace report` → Read events.jsonl, generate HTML, open in browser. With `--watch`, serve it from a loopback `node:http` server instead: the page polls `/api/state` (a signature) and pulls `/api/data` only when it changed, re-rendering in place (#228)
-8. `cc-skill-trace scan` → Backfill by traversing `~/.claude/projects/**/*.jsonl`. Reconcile hook-originated events with `selectNewEvents` (session+skill+args+time window) to prevent double-registration. On a match, `enrichExistingEvents` backfills the existing event's `triggerMessage`/`source` via `updateEvent` (#223)
+8. `cc-skill-trace scan` → Backfill by traversing `~/.claude/projects/**/*.jsonl`. `mergeScannedEvents` reconciles hook-originated events with `selectNewEvents` (event ID, falling back to session+skill+args+time window) to prevent double-registration. On a match, `enrichExistingEvents` finds the gaps to backfill in the existing event (#223)
 
 ### Key design decisions
 
@@ -98,6 +100,19 @@ src/
 - `install`/`uninstall` identify hooks in settings.json by exact match of `hooks[].command` field (`isCcSkillTraceHook`). Never accidentally touch other tools' hooks
 - Override `~/.codex` and `~/.copilot` locations via `CC_CODEX_HOME` / `CC_COPILOT_HOME` environment variables (same pattern as `CC_PROJECTS_DIR`). `providers/codex.ts`/`copilot.ts` read these as **call-time functions** (`codexHome()`/`copilotHome()`) not module-level constants — because if they were constants, tests that swap `process.env` would not be properly sandboxed
 
+### Claude Code log and hook format (verified against real 2.0.30–2.1.358 output)
+
+Facts the parser and hooks depend on. Test fixtures that don't reproduce these shapes hid several bugs, so copy real log entries when adding tests.
+
+- **A skill the user runs as `/name` never produces a `Skill` tool_use.** It is logged as a user entry with `<command-name>` markup followed by an `isMeta` entry holding the skill body (`invokedSkill`, or text starting with "Base directory for this skill:"). Built-in commands use the same markup without a skill body. `context: fork` skills are logged as plain `/name` text and can only be captured by the hook
+- **Most `role: "user"` entries are not prompts** (tool results, `isMeta` context, compaction summaries, local command output). `promptText()` in `parser.ts` decides what counts as a trigger
+- **The Skill tool_result is only "Launching skill: X"**. The body is a separate `isMeta` entry linked by `sourceToolUseID`
+- **Subagents log to `<session>/subagents/**/*.jsonl`**, not to the main session file
+- **Skill text placeholders**: `$ARGUMENTS` is replaced before the model sees the skill; `{{args}}` is not a placeholder. The user's shell runs the block, and zsh (macOS default) doesn't word-split `$VAR`, so SKILL.md puts `$ARGUMENTS` straight into `set --`
+- **`--fork-session` copies history** into a new file with the same `uuid`/tool_use ids/`turnPromptId` but a new `sessionId` and `promptId`
+- **Event IDs**: hook payloads carry `tool_use_id` and `prompt_id`, equal to the log's tool_use id and `turnPromptId`. Both sides derive the same event ID from them (`core/event-id.ts`)
+- **Never register a hook event name an older Claude Code may not know.** Up to at least 2.1.100, one unknown key under `hooks` (even with an empty array) makes Claude Code silently ignore the whole settings.json, including permission rules. `UserPromptExpansion` is therefore gated by `MIN_VERSION_FOR_EXPANSION_HOOK` (`cli/hooks.ts`), never written to shared project settings, and `uninstall` deletes emptied keys
+
 ### Multi-provider skill invocation detection (#v3-multi-provider)
 
 - **Claude Code**: Has a dedicated `Skill` tool_use, so detection is certain (stable)
@@ -107,14 +122,17 @@ src/
 
 ### Concurrency safety design (#161)
 
-- `appendEvent` uses only `fs.appendFile` (O_APPEND) — a pure append operation. On POSIX, a single write smaller than PIPE_BUF is atomic even across multiple processes, and a single-event JSON line is far smaller than that. **Multiple `hook-capture` processes launching simultaneously cannot corrupt or overwrite lines.** The "hook-capture cross-process concurrency" test in `src/cli/integration.test.ts` verifies this by spawning real processes in parallel
-- `pruneEvents`/`clearEvents`/`updateEvent`/`repairStore` are read-modify-write (load all, rewrite), guaranteeing serialization only **within a process** via `enqueueWrite` per-directory promise chain. These are explicitly-invoked CLI commands; the risk of simultaneous multi-process execution against the same store is judged low. Cross-process file locking is intentionally not implemented — simultaneous execution is permitted to lose one side's changes (accepted tradeoff)
+- Several processes write the store at once: each hook is its own process, `hook-capture --post` **rewrites** the file to record an outcome, and `/skill-trace` runs `show --scan` in the middle of a session. An append is atomic by itself (one small `O_APPEND` write) but is lost if it lands between another process's read and rename. So **every write goes through `withStoreLock`** (`core/lock.ts`, an `O_EXCL` file `events.jsonl.lock` holding PID, host and a token) in addition to the in-process `enqueueWrite` chain. Never write `events.jsonl` any other way
+- `appendEvent` waits at most 2 seconds and then appends without the lock, so a hook never stalls the session or drops its event. Rewrites (`enqueueRewrite`) wait longer and throw instead. A lock whose owner is dead is taken over at once; on another host, after 10 seconds. The lock isn't reentrant
+- Rewrites go through `replaceEvents` (`.tmp` → rename), so readers need no lock
+- A scan merges with `mergeScannedEvents`, which reads, dedupes and writes in one locked step. Don't split it back into `readEvents` + `appendEvent`: a hook could record the same invocation in between
+- The "hook-capture cross-process concurrency" tests in `src/cli/integration.test.ts` spawn real processes in parallel to verify this
 
 ### hook-capture and triggerMessage limitations
 
 Events recorded via real-time hooks (`hook-capture`) do not include `triggerMessage` at the time they're captured — the PreToolUse hook payload never includes the immediately preceding user message (a permanent limitation).
 
-However, running `cc-skill-trace scan` re-discovers the same invocation from the session log, and `store.ts`'s `enrichExistingEvents` (#223) backfills the missing `triggerMessage` **onto the existing hook-captured event in place** (never as a new, duplicate row). `source` is similarly upgraded to `"user"` when the hook side is `"claude"` (unknown/default) and scan finds stronger evidence (e.g. Codex's explicit `$SkillName` mention, or Claude Code's slash-command detection). Only values are ever added — an existing value is never overwritten or downgraded (`"user"` → `"claude"`). In short: `hook-capture` alone permanently lacks `triggerMessage`, but running `scan` afterward backfills it.
+However, running `cc-skill-trace scan` re-discovers the same invocation from the session log, and `store.ts`'s `enrichExistingEvents` (#223) backfills the missing `triggerMessage` **onto the existing hook-captured event in place** (never as a new, duplicate row). `source` is similarly upgraded to `"user"` when the hook side is `"claude"` (unknown/default) and scan finds stronger evidence (e.g. Codex's explicit `$SkillName` mention, or Claude Code's slash-command detection). `injectedTokens` and `gitBranch` are backfilled the same way. A real value is never overwritten or downgraded (`"user"` → `"claude"`); only the empty triggers and launch-notice token counts that 3.0 and earlier stored are replaced. In short: `hook-capture` alone permanently lacks `triggerMessage`, but running `scan` afterward backfills it.
 
 ### Claude Code plugin distribution
 
@@ -137,4 +155,4 @@ Commits and PR titles follow Conventional Commits; PRs are squash-merged, so the
 
 ### Where to add tests
 
-New core logic goes in the corresponding `*.test.ts` file (example: `core/filter.ts` → `core/filter.test.ts`). End-to-end CLI behavior (real subprocess spawning, sandboxed `HOME`/`CC_STORE_DIR`/`CC_PROJECTS_DIR`) is consolidated in `cli/integration.test.ts`.
+New core logic goes in the corresponding `*.test.ts` file (example: `core/filter.ts` → `core/filter.test.ts`). `npm test` picks up every `src/**/*.test.ts` by glob. End-to-end CLI behavior (real subprocess spawning, sandboxed `HOME`/`CC_STORE_DIR`/`CC_PROJECTS_DIR`) is consolidated in `cli/integration.test.ts`.

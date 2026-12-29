@@ -253,11 +253,15 @@ export function groupByCwd(events: SkillInvocationEvent[]): CwdStat[] {
 
 // ─── Cost estimation (#49) ───────────────────────────────────────────────────
 
-/** USD per million input tokens, by model family. Rough public list prices. */
+/**
+ * USD per million input tokens for the current model of each family (Anthropic API
+ * list prices, December 2026). Haiku's applies to prompts up to 100K tokens.
+ */
 export const MODEL_INPUT_PRICES_PER_MTOK: Record<string, number> = {
-  opus: 15,
-  sonnet: 3,
-  haiku: 1,
+  fable: 8,
+  opus: 4,
+  sonnet: 2,
+  haiku: 0.1,
 };
 
 /** Result of {@link estimateCost}. */
@@ -277,12 +281,9 @@ export interface CostEstimate {
  * lower bound and an approximation, not a bill.
  */
 export function estimateCost(events: SkillInvocationEvent[], model = "sonnet"): CostEstimate {
-  const key = model.toLowerCase().includes("opus")
-    ? "opus"
-    : model.toLowerCase().includes("haiku")
-      ? "haiku"
-      : "sonnet";
-  // biome-ignore lint/style/noNonNullAssertion: key is narrowed to one of "opus"/"haiku"/"sonnet" above, and MODEL_INPUT_PRICES_PER_MTOK defines an entry for each.
+  const name = model.toLowerCase();
+  const key = Object.keys(MODEL_INPUT_PRICES_PER_MTOK).find((k) => name.includes(k)) ?? "sonnet";
+  // biome-ignore lint/style/noNonNullAssertion: key is one of the table's own keys, or "sonnet", which it defines.
   const price = MODEL_INPUT_PRICES_PER_MTOK[key]!;
   const perSkill = new Map<string, number>();
   let total = 0;

@@ -9,7 +9,7 @@
   "properties": {
     "id": {
       "type": "string",
-      "description": "Unique event ID. The tool_use block ID when scanned from a session log, or a random UUID when captured live by the hook."
+      "description": "Unique event ID. The tool_use block ID for a Skill tool call, or `slash_<prompt id>_<skill>` for a skill the user ran as a slash command. A random UUID when the hook payload carries neither (including all hook-captured events from 3.0 and earlier)."
     },
     "v": {
       "type": "integer",
@@ -40,8 +40,7 @@
     },
     "triggerMessage": {
       "type": "string",
-      "maxLength": 300,
-      "description": "The user message that immediately preceded this invocation, truncated. Omitted when capture is disabled (#74) or unavailable (hook-captured events without a scan backfill)."
+      "description": "The prompt that preceded this invocation, truncated to `triggerMessageMaxLen` characters (default 300). Omitted when capture is disabled (#74) or unavailable (hook-captured events without a scan backfill)."
     },
     "injectedTokens": {
       "type": "integer",
@@ -59,7 +58,7 @@
     "recordedVia": {
       "type": "string",
       "enum": ["hook", "scan"],
-      "description": "How the event entered the store: real-time PreToolUse hook capture, or retroactive session-log scan."
+      "description": "How the event entered the store: real-time hook capture, or retroactive session-log scan."
     },
     "tags": {
       "type": "array",
@@ -69,12 +68,17 @@
     "outcome": {
       "type": "string",
       "enum": ["ok", "error"],
-      "description": "Invocation result reported by the PostToolUse hook (#144)."
+      "description": "Invocation result, from the PostToolUse hook (#144) or the logged tool result."
     },
     "durationMs": {
       "type": "integer",
       "minimum": 0,
       "description": "Milliseconds between the PreToolUse and PostToolUse hooks, when both fired (#144)."
+    },
+    "provider": {
+      "type": "string",
+      "enum": ["claude-code", "codex", "copilot"],
+      "description": "Which agent CLI produced this event (schema v3). Absent means \"claude-code\"."
     }
   }
 }
