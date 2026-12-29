@@ -481,7 +481,7 @@ Run `cc-skill-trace doctor --check-store`, then `cc-skill-trace doctor --fix-sto
 **Windows / WSL specifics**
 `report` opens the default browser via `cmd /c start` on native Windows and via `wslview`/PowerShell fallback under WSL. `which`-based checks in `SKILL.md` fall back to `where`. Settings writes are atomic via a temp-file rename, matching POSIX behavior as closely as Windows allows.
 
-**Platform compatibility**: tested in CI on Linux, macOS and Windows across Node 18/20/22 — see [`ci.yml`](.github/workflows/ci.yml).
+**Platform compatibility**: tested in CI on Linux, macOS and Windows across Node 20/22/24/26 (Linux runs all four, macOS and Windows the oldest and newest) — see [`ci.yml`](.github/workflows/ci.yml).
 
 ---
 
@@ -520,7 +520,7 @@ interface SkillInvocationEvent {
 
 ## Requirements
 
-- Node.js 18 or later (18/20/22 covered in CI)
+- Node.js 20 or later (20/22/24/26 covered in CI)
 - npm 9 or later
 - Claude Code (with skill support)
 

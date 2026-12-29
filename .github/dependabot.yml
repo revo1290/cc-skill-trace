@@ -10,6 +10,11 @@ updates:
     groups:
       dev-dependencies:
         dependency-type: development
+    ignore:
+      # commander 15+ requires Node 22.12, but we support Node 20. Drop this
+      # together with Node 20.
+      - dependency-name: commander
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
