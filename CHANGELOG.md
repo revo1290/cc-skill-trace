@@ -13,18 +13,24 @@ Re-run `cc-skill-trace install` to add the new slash-command hook, then run a fu
 
 ### Changed
 - **Breaking:** Node.js 20 or later is required; Node 18 is no longer supported. CI now covers Node 20, 22, 24 and 26
+- `npm test` finds the test files itself; before, one missing from the list in `package.json` was silently skipped
 - Moved from commander 15 to 14: version 15 requires Node 22.12, so installing on the older versions we claimed to support was outside its supported range
 
 ### Added
 - Skills you run as `/name` are now captured live, through Claude Code's `UserPromptExpansion` hook. `install` only registers it in your global settings and only for Claude Code 2.1.110 or later: older versions (verified up to 2.1.100) silently ignore the *entire* `settings.json`, permission rules included, when it contains a hook event they don't know. Without the hook, `scan` still finds these invocations. `doctor` and `status` report its state
 - `scan` reads subagent logs (`<session>/subagents/**`), so skills invoked inside a subagent are no longer missed
 - `scan` records the outcome (`ok`/`error`) of `Skill` calls, and backfills `injectedTokens` and `gitBranch` onto hook-captured events, so `stats --cost` and the per-branch report also cover live-captured data
-- Public API: `updateEvents`, which applies many patches in one rewrite of the store
+- `stats --cost fable`
+- Public API: `updateEvents`, which applies many patches in one rewrite of the store, and `mergeScannedEvents`, which merges scan results into it
 - `report --watch` — serve the HTML report from a local `node:http` server (loopback-only) so the browser tab updates in place as new invocations land, the way `show --follow` keeps the terminal dashboard current. `--port` picks a fixed port (default: any free one) and `--interval` sets the browser poll interval (default 2000ms). Plain `report` is unchanged: still a standalone, dependency-free `file://` snapshot (#228)
 - Public API: `computeReportData`/`renderHtmlReport` (report aggregation split from HTML rendering), `startLiveReportServer`, and `eventsFilePath`
 - Conventional Commits are now enforced on pull-request titles (`.github/workflows/commit-lint.yml`), and the release workflow updates `CHANGELOG.md` automatically — hand-written `## [Unreleased]` notes are promoted as-is, commit subjects are only used when that section is empty (#114)
 
 ### Fixed
+- Events and outcomes could be lost when several hooks ran at the same time, or when a scan ran during a session (which `/skill-trace` does): recording an outcome rewrites the store and dropped whatever another process had just written. All writers now take a cross-process lock
+- `/skill-trace <options>` could fail silently in zsh, the macOS default shell, because the options were passed as a single argument. Quoted values such as `--grep "two words"` now work too, and a failing command says so. Re-run `cc-skill-trace install` to update the installed skill
+- `stats --cost` used outdated prices, such as $15 instead of $4 per million input tokens for Opus. It now uses the December 2026 list prices of the current models
+- `scan --resume` could permanently skip what a session log gained while the previous scan was running
 - User-invoked skills were never recorded. Claude Code expands `/name` straight into the prompt without calling the `Skill` tool, so every trace showed close to 100% auto-triggered. `scan` now recognises these from the session log
 - `triggerMessage` was empty whenever Claude had used any tool before the skill, because tool results are logged as user messages too. Injected skill bodies, compaction summaries and local command output are no longer mistaken for the trigger either
 - `injectedTokens` (and therefore `stats --cost`) measured the "Launching skill: …" notice, a handful of tokens, instead of the skill body

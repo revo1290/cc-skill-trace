@@ -380,6 +380,35 @@ describe("hook-capture cross-process concurrency (#161)", () => {
 
     await rm(root, { recursive: true, force: true });
   });
+
+  // Recording an outcome rewrites the file, so it used to drop events and outcomes
+  // that other hook processes wrote between its read and its rename.
+  it("loses nothing when PreToolUse and PostToolUse hooks run at the same time", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cc-skill-trace-concurrency-test-"));
+    const env = { ...process.env, CC_STORE_DIR: root, NO_COLOR: "1" };
+    const N = 8;
+    const hook = (id: number, ...args: string[]) =>
+      new Promise<void>((resolvePromise, reject) => {
+        const child = spawn("node", ["--import", "tsx/esm", CLI_ENTRY, "hook-capture", ...args], { env });
+        child.stdin.end(JSON.stringify({
+          session_id: "s", tool_name: "Skill", tool_input: { skill: `k${id}` }, tool_use_id: `toolu_${id}`,
+        }));
+        child.on("error", reject);
+        child.on("exit", (code) => (code === 0 ? resolvePromise() : reject(new Error(`exit ${code}`))));
+      });
+    const ids = Array.from({ length: N }, (_, i) => i);
+    const seed = ids.map((i) => JSON.stringify({
+      id: `toolu_${i}`, timestamp: new Date().toISOString(), sessionId: "s", skillName: `k${i}`, source: "claude",
+    }));
+    await writeFile(join(root, "events.jsonl"), `${seed.join("\n")}\n`);
+
+    await Promise.all(ids.flatMap((i) => [hook(i, "--post"), hook(i + N)]));
+
+    const events = (await readFile(join(root, "events.jsonl"), "utf-8")).trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(new Set(events.map((e) => e.id)).size, 2 * N, "every event must survive");
+    assert.equal(events.filter((e) => e.outcome === "ok").length, N, "every outcome must survive");
+    await rm(root, { recursive: true, force: true });
+  });
 });
 
 describe("multi-provider install/hook-capture (#v3-multi-provider)", () => {

@@ -212,7 +212,7 @@ cc-skill-trace check --max-auto-rate 80  # CI gate: exit 1 if the threshold is e
 cc-skill-trace stats                     # daily activity, streaks, hour-of-day, top sessions/dirs
 cc-skill-trace stats --days 30 --limit 10
 cc-skill-trace stats --cost              # estimate injected-token cost (sonnet pricing)
-cc-skill-trace stats --cost opus
+cc-skill-trace stats --cost opus         # or haiku, fable
 ```
 
 ### Browser Report

@@ -9,6 +9,7 @@ import {
   appendEvent, readEvents, clearEvents, pruneEvents, backupEvents, pendingWriteQueueCount, selectNewEvents, DEDUP_WINDOW_MS,
   checkStore, repairStore, updateEvent, updateEvents, mergeStores, readLastEvent, enrichExistingEvents,
   mergeEventSources, readEventSource,
+  mergeScannedEvents,
 } from "./store.js";
 import type { SkillInvocationEvent } from "./types.js";
 
@@ -674,5 +675,40 @@ describe("store", () => {
       const result = await repairStore(dir + "-repair-missing");
       assert.deepEqual(result, { kept: 0, droppedCorrupt: 0, droppedDuplicates: 0 });
     });
+  });
+});
+
+describe("mergeScannedEvents", () => {
+  let dir: string;
+  before(async () => {
+    dir = await mkdtemp(join(tmpdir(), "cc-skill-trace-merge-scanned-"));
+  });
+  after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("appends new events, enriches stored ones, and is a no-op the second time", async () => {
+    await appendEvent(makeEvent({ id: "toolu_1", source: "claude", recordedVia: "hook" }), dir);
+    const scanned = [
+      makeEvent({ id: "toolu_1", source: "claude", triggerMessage: "make a pdf" }),
+      makeEvent({ id: "toolu_2", source: "claude" }),
+    ];
+
+    const first = await mergeScannedEvents(scanned, dir);
+    assert.deepEqual(first.fresh.map((e) => e.id), ["toolu_2"]);
+    assert.deepEqual(first.enriched.map((e) => e.id), ["toolu_1"]);
+    const stored = await readEvents({ dir });
+    assert.deepEqual(stored.map((e) => e.id), ["toolu_1", "toolu_2"]);
+    assert.equal(stored[0]?.triggerMessage, "make a pdf");
+    assert.equal(stored[0]?.recordedVia, "hook");
+
+    assert.deepEqual(await mergeScannedEvents(scanned, dir), { fresh: [], enriched: [] });
+  });
+
+  it("imports each event once when merges and appends overlap", async () => {
+    const overlap = Array.from({ length: 5 }, (_, i) => makeEvent({ id: `toolu_o${i}` }));
+    await Promise.all([1, 2, 3].map(() => mergeScannedEvents(overlap, dir)));
+    const ids = (await readEvents({ dir })).map((e) => e.id).filter((id) => id.startsWith("toolu_o"));
+    assert.equal(ids.length, 5);
   });
 });

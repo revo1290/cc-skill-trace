@@ -7,14 +7,13 @@ import type { ExtractAllOptions } from "../../core/parser.js";
 import { ALL_PROVIDER_IDS, getProvider } from "../../core/providers/index.js";
 import { extractAllInvocationsForProvider } from "../../core/providers/scan.js";
 import {
-  appendEvent,
   backupEvents,
   clearEvents,
   enrichExistingEvents,
+  mergeScannedEvents,
   readEvents,
   selectNewEvents,
   uniqueById,
-  updateEvents,
 } from "../../core/store.js";
 import type { EventEnrichment } from "../../core/store.js";
 import type { ProviderId, SkillInvocationEvent } from "../../core/types.js";
@@ -89,20 +88,16 @@ export async function scanAndMerge(opts: ScanAndMergeOptions = {}): Promise<Scan
     providerId === "claude-code"
       ? await extractAllInvocations(extractOpts)
       : await extractAllInvocationsForProvider(getProvider(providerId), extractOpts);
-  const stored = await readEvents({});
-  // Dedup against everything already stored — including hook-captured events,
-  // which carry a random UUID rather than the scan's tool_use id, so a plain
-  // id match would re-import every one of them (#182).
-  const fresh = selectNewEvents(stored, events);
-  // Candidates that matched an existing event (and were dropped above) may
-  // still carry a triggerMessage/source the existing hook-captured event is
-  // missing — backfill those onto the existing event in place (#223).
-  const enriched = enrichExistingEvents(stored, events);
-  if (!opts.dryRun) {
-    for (const ev of fresh) await appendEvent(ev);
-    await updateEvents(enriched);
+  const all = uniqueById(events);
+  if (opts.dryRun) {
+    const stored = await readEvents({});
+    return {
+      events: all,
+      fresh: selectNewEvents(stored, events),
+      enriched: enrichExistingEvents(stored, events),
+    };
   }
-  return { events: uniqueById(events), fresh, enriched };
+  return { events: all, ...(await mergeScannedEvents(events)) };
 }
 
 /** Per-skill one-line summary of freshly imported events (#155). */
@@ -141,22 +136,23 @@ async function resumeCursorFor(providerId: ProviderId): Promise<number | undefin
     : state.lastScanMtimeMsByProvider?.[providerId];
 }
 
-/** Persist the resume cursor for one provider after a scan that wrote to the store (#165, #227). */
-async function saveResumeCursor(providerId: ProviderId): Promise<void> {
+/**
+ * Work out the resume cursor for one provider and return a function that saves it
+ * (#165, #227). Call this before scanning: a session log that grows during the scan
+ * must stay newer than the cursor, or the next --resume would skip it.
+ */
+async function prepareResumeCursor(providerId: ProviderId): Promise<() => Promise<void>> {
   if (providerId === "claude-code") {
-    const files = await listSessionFiles();
-    await saveState({ lastScanMtimeMs: newestMtimeMs(files) });
-    return;
+    const lastScanMtimeMs = newestMtimeMs(await listSessionFiles());
+    return () => saveState({ lastScanMtimeMs });
   }
-  const provider = getProvider(providerId);
-  const files = (await provider.listSessionFiles?.()) ?? [];
-  const state = await loadState();
-  await saveState({
-    lastScanMtimeMsByProvider: {
-      ...state.lastScanMtimeMsByProvider,
-      [providerId]: newestMtimeMs(files),
-    },
-  });
+  const mtimeMs = newestMtimeMs((await getProvider(providerId).listSessionFiles?.()) ?? []);
+  return async () => {
+    const state = await loadState();
+    await saveState({
+      lastScanMtimeMsByProvider: { ...state.lastScanMtimeMsByProvider, [providerId]: mtimeMs },
+    });
+  };
 }
 
 async function runScanOnce(opts: {
@@ -184,6 +180,7 @@ async function runScanOnce(opts: {
     );
   }
 
+  const saveCursor = await prepareResumeCursor(providerId);
   const { events, fresh, enriched } = await scanAndMerge({
     since: opts.since,
     sessionId: opts.session,
@@ -194,7 +191,7 @@ async function runScanOnce(opts: {
   });
 
   if (!opts.dryRun) {
-    await saveResumeCursor(providerId);
+    await saveCursor();
   }
 
   let filtered = events;
@@ -263,6 +260,7 @@ async function runScanAllProviders(opts: {
       );
     }
 
+    const saveCursor = await prepareResumeCursor(providerId);
     const { events, fresh } = await scanAndMerge({
       since: opts.since,
       sessionId: opts.session,
@@ -273,7 +271,7 @@ async function runScanAllProviders(opts: {
     });
 
     if (!opts.dryRun) {
-      await saveResumeCursor(providerId);
+      await saveCursor();
     }
 
     const label = chalk.bold(`  ${providerId}:`);

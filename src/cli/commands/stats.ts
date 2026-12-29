@@ -29,7 +29,7 @@ export function registerStatsCommands(program: Command): void {
   addFilterOptions(stats)
     .option("--days <n>", "Daily-activity window in days (default 14) (#102)", parseLimitOpt)
     .option("--limit <n>", "Rows per section (default 5) (#191)", parseLimitOpt)
-    .option("--cost [model]", "Estimate injected-token cost; model: sonnet|opus|haiku (#49)")
+    .option("--cost [model]", "Estimate injected-token cost; model: sonnet|opus|haiku|fable (#49)")
     .option("--scan", "Scan session logs first")
     .action(async (opts) => {
       const filter = filterFromOpts(opts);
