@@ -7,12 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+Re-run `cc-skill-trace install` to add the new slash-command hook, then run a full `cc-skill-trace scan` once (not `scan --resume`, which skips files it has already seen). The scan imports the invocations earlier versions missed and repairs the ones they recorded with an empty trigger or a wrong token count. Expect auto-trigger rates to drop: skills you ran yourself are now counted.
+
 ### Added
+- Skills you run as `/name` are now captured live, through Claude Code's `UserPromptExpansion` hook. `install` only registers it in your global settings and only for Claude Code 2.1.110 or later: older versions (verified up to 2.1.100) silently ignore the *entire* `settings.json`, permission rules included, when it contains a hook event they don't know. Without the hook, `scan` still finds these invocations. `doctor` and `status` report its state
+- `scan` reads subagent logs (`<session>/subagents/**`), so skills invoked inside a subagent are no longer missed
+- `scan` records the outcome (`ok`/`error`) of `Skill` calls, and backfills `injectedTokens` and `gitBranch` onto hook-captured events, so `stats --cost` and the per-branch report also cover live-captured data
+- Public API: `updateEvents`, which applies many patches in one rewrite of the store
 - `report --watch` — serve the HTML report from a local `node:http` server (loopback-only) so the browser tab updates in place as new invocations land, the way `show --follow` keeps the terminal dashboard current. `--port` picks a fixed port (default: any free one) and `--interval` sets the browser poll interval (default 2000ms). Plain `report` is unchanged: still a standalone, dependency-free `file://` snapshot (#228)
 - Public API: `computeReportData`/`renderHtmlReport` (report aggregation split from HTML rendering), `startLiveReportServer`, and `eventsFilePath`
 - Conventional Commits are now enforced on pull-request titles (`.github/workflows/commit-lint.yml`), and the release workflow updates `CHANGELOG.md` automatically — hand-written `## [Unreleased]` notes are promoted as-is, commit subjects are only used when that section is empty (#114)
 
 ### Fixed
+- User-invoked skills were never recorded. Claude Code expands `/name` straight into the prompt without calling the `Skill` tool, so every trace showed close to 100% auto-triggered. `scan` now recognises these from the session log
+- `triggerMessage` was empty whenever Claude had used any tool before the skill, because tool results are logged as user messages too. Injected skill bodies, compaction summaries and local command output are no longer mistaken for the trigger either
+- `injectedTokens` (and therefore `stats --cost`) measured the "Launching skill: …" notice, a handful of tokens, instead of the skill body
+- Hook and scan events are now matched by the tool-call or prompt ID instead of only a 5-second window, so quick repeat calls are kept apart and slow ones aren't imported twice. Sessions copied by `claude --fork-session` no longer produce duplicate event IDs
+- `uninstall` no longer leaves empty hook event keys behind in `settings.json`
+- The published JSON Schema rejected events with the v3 `provider` field, and trigger messages longer than 300 characters
 - HTML report: when Chart.js could not be loaded (offline, or a blocked CDN), the `onerror` fallback ran while the page was still in `<head>` and threw instead of rendering its "charts unavailable" notice. The message now appears in place of the two canvases, and the heatmap, per-branch bars and event table — none of which need Chart.js — keep rendering
 
 ## [3.0.0] — 2026-08-02

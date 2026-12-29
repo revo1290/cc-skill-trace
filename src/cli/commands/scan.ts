@@ -13,7 +13,8 @@ import {
   enrichExistingEvents,
   readEvents,
   selectNewEvents,
-  updateEvent,
+  uniqueById,
+  updateEvents,
 } from "../../core/store.js";
 import type { EventEnrichment } from "../../core/store.js";
 import type { ProviderId, SkillInvocationEvent } from "../../core/types.js";
@@ -99,9 +100,9 @@ export async function scanAndMerge(opts: ScanAndMergeOptions = {}): Promise<Scan
   const enriched = enrichExistingEvents(stored, events);
   if (!opts.dryRun) {
     for (const ev of fresh) await appendEvent(ev);
-    for (const enrichment of enriched) await updateEvent(enrichment.id, enrichment.patch);
+    await updateEvents(enriched);
   }
-  return { events, fresh, enriched };
+  return { events: uniqueById(events), fresh, enriched };
 }
 
 /** Per-skill one-line summary of freshly imported events (#155). */

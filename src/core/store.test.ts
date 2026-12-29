@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import {
   appendEvent, readEvents, clearEvents, pruneEvents, backupEvents, pendingWriteQueueCount, selectNewEvents, DEDUP_WINDOW_MS,
-  checkStore, repairStore, updateEvent, mergeStores, readLastEvent, enrichExistingEvents,
+  checkStore, repairStore, updateEvent, updateEvents, mergeStores, readLastEvent, enrichExistingEvents,
   mergeEventSources, readEventSource,
 } from "./store.js";
 import type { SkillInvocationEvent } from "./types.js";
@@ -317,6 +317,65 @@ describe("store", () => {
       // Candidates are only compared against `existing`, never each other, so both survive.
       const fresh = selectNewEvents([], [first, second]);
       assert.deepEqual(fresh.map((e) => e.id).sort(), ["toolu_1", "toolu_2"]);
+    });
+  });
+
+  describe("matching by derived event IDs", () => {
+    const at = (id: string, extra: object = {}) =>
+      makeEvent({ id, timestamp: "2026-01-01T00:00:00.000Z", sessionId: "s1", skillName: "pdf", ...extra });
+
+    it("keeps two calls of one skill apart when both have a tool_use id, even within the window", () => {
+      assert.deepEqual(selectNewEvents([at("toolu_1")], [at("toolu_1"), at("toolu_2")]).map((e) => e.id), ["toolu_2"]);
+    });
+
+    it("never matches a slash command with a Skill tool call", () => {
+      const slash = at("slash_p1_pdf", { source: "user" });
+      for (const other of ["toolu_1", "legacy-uuid"]) {
+        assert.equal(selectNewEvents([at(other)], [slash]).length, 1);
+        assert.deepEqual(enrichExistingEvents([at(other, { triggerMessage: "x" })], [slash]), []);
+      }
+    });
+
+    it("falls back to the window for slash commands whose IDs were derived differently", () => {
+      assert.deepEqual(selectNewEvents([at("slash_prompt_pdf")], [at("slash_entry-uuid_pdf")]), []);
+    });
+
+    it("imports the copies made by --fork-session once, or not at all if the original is stored", () => {
+      const original = at("toolu_1");
+      const fork = at("toolu_1", { sessionId: "fork" });
+      assert.equal(selectNewEvents([], [original, fork]).length, 1);
+      const legacyHookEvent = at("legacy-uuid");
+      assert.deepEqual(selectNewEvents([legacyHookEvent], [fork, original]), []);
+    });
+  });
+
+  describe("enrichExistingEvents repairs events stored by 3.0 and earlier", () => {
+    const stored = makeEvent({ id: "toolu_1", skillName: "pdf", triggerMessage: "", injectedTokens: 5 });
+    const scanned = { ...stored, triggerMessage: "make a pdf", injectedTokens: 900, gitBranch: "main" };
+
+    it("replaces an empty trigger and a launch-notice token count, once", () => {
+      const [e] = enrichExistingEvents([stored], [scanned]);
+      assert.deepEqual(e.patch, { triggerMessage: "make a pdf", injectedTokens: 900, gitBranch: "main" });
+      assert.deepEqual(enrichExistingEvents([{ ...stored, ...e.patch }], [scanned]), []);
+    });
+
+    it("keeps a token count that was really measured", () => {
+      const [e] = enrichExistingEvents([{ ...stored, injectedTokens: 850 }], [scanned]);
+      assert.equal(e.patch.injectedTokens, undefined);
+    });
+  });
+
+  describe("updateEvents", () => {
+    it("patches several events in one go and reports how many it found", async () => {
+      const d = `${dir}-batch`;
+      for (const id of ["a", "b", "c"]) await appendEvent(makeEvent({ id }), d);
+      const n = await updateEvents(
+        [{ id: "a", patch: { outcome: "ok" } }, { id: "c", patch: { outcome: "error" } }, { id: "zz", patch: {} }],
+        d
+      );
+      assert.equal(n, 2);
+      assert.deepEqual((await readEvents(d)).map((e) => e.outcome), ["ok", undefined, "error"]);
+      assert.equal(await updateEvents([], d), 0);
     });
   });
 

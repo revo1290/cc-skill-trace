@@ -20,5 +20,6 @@
 If `/skill-trace` is not appearing in Claude Code after `cc-skill-trace install`:
 
 - Confirm the hook was registered: check `~/.claude/settings.json` for a `PreToolUse` entry with matcher `"Skill"`.
+- Run `cc-skill-trace doctor`, which checks the hooks, the skill file and the event store.
 - Restart Claude Code after installing.
 - Re-run `cc-skill-trace install` if the entry is missing.

@@ -5,10 +5,13 @@ import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { estimateTokens } from "./analyze.js";
 import { expandTilde } from "./utils.js";
+import { slashEventId } from "./event-id.js";
 import type {
   ContentBlock,
+  InvocationOutcome,
   SessionLogEntry,
   SkillInvocationEvent,
+  TextContent,
   ToolResult,
   ToolUse,
 } from "./types.js";
@@ -148,8 +151,29 @@ export interface SessionFileInfo {
   mtimeMs: number;
 }
 
+/** Recursively collect `.jsonl` files below `dir` (missing/unreadable directories yield nothing). */
+async function collectJsonl(dir: string, out: SessionFileInfo[]): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await collectJsonl(full, out);
+    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      try {
+        out.push({ path: full, mtimeMs: (await stat(full)).mtimeMs });
+      } catch {
+        // skip unreadable files
+      }
+    }
+  }
+}
+
 /**
  * List session files, optionally scoped to one session ID.
+ *
+ * Subagents log to their own files under `<sessionId>/subagents/`, next to the
+ * main `<sessionId>.jsonl`, so those are listed too: a skill invoked inside a
+ * subagent appears nowhere in the main file.
  *
  * Claude Code names session files `<sessionId>.jsonl`, so when a session
  * filter is given we skip unrelated files by name instead of reading every
@@ -178,8 +202,14 @@ export async function listSessionFiles(sessionId?: string): Promise<SessionFileI
     try {
       const s = await stat(projectPath);
       if (!s.isDirectory()) continue;
-      const sessionFiles = await readdir(projectPath);
-      for (const f of sessionFiles) {
+      const sessionFiles = await readdir(projectPath, { withFileTypes: true });
+      for (const dirent of sessionFiles) {
+        const f = dirent.name;
+        if (dirent.isDirectory()) {
+          if (sessionId && f !== sessionId) continue;
+          await collectJsonl(join(projectPath, f, "subagents"), files);
+          continue;
+        }
         if (!f.endsWith(".jsonl")) continue;
         if (sessionId && basename(f, ".jsonl") !== sessionId) continue;
         const full = join(projectPath, f);
@@ -206,9 +236,85 @@ export interface ExtractOptions {
   captureTriggerMessages?: boolean;
 }
 
+/** Concatenated text of a message, ignoring tool_result/tool_use/image blocks. */
+function messageText(entry: SessionLogEntry): string {
+  const content = entry.message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((b): b is TextContent => b.type === "text")
+    .map((b) => b.text)
+    .join(" ");
+}
+
+/** A `/name args` prompt, decoded from the markup Claude Code logs it as. */
+interface SlashCommand {
+  name: string;
+  args?: string;
+}
+
 /**
- * Extract all Skill tool invocations from a single JSONL session file.
- * For each invocation we also capture the nearest preceding user message
+ * Claude Code does not log a typed slash command verbatim, but as
+ * `<command-name>/pdf</command-name>` + `<command-args>…</command-args>`
+ * (2.0.x omits the leading slash).
+ */
+function parseSlashCommand(text: string): SlashCommand | undefined {
+  const name = /<command-name>\s*\/?([^<]+?)\s*<\/command-name>/.exec(text)?.[1];
+  if (!name) return undefined;
+  const args = /<command-args>([\s\S]*?)<\/command-args>/.exec(text)?.[1]?.trim();
+  return { name, args: args || undefined };
+}
+
+/** Output of `/local` and `!bash` commands, which is logged with role "user" too. */
+const COMMAND_OUTPUT_RE = /^\s*<(local-command-[a-z]+|bash-stdout|bash-stderr)>/;
+
+/**
+ * The prompt a user-role entry carries, or undefined when nobody typed it.
+ *
+ * Most user-role entries are not prompts: tool results, injected skill bodies
+ * and other harness context (`isMeta`), compaction summaries and local command
+ * output all share the role. Treating them as the trigger is what used to
+ * leave `triggerMessage` empty whenever Claude ran any tool before the skill.
+ */
+function promptText(entry: SessionLogEntry): string | undefined {
+  if (entry.message?.role !== "user" || entry.isMeta || entry.isCompactSummary) return undefined;
+  const text = messageText(entry);
+  if (!text.trim() || COMMAND_OUTPUT_RE.test(text)) return undefined;
+  const slash = parseSlashCommand(text);
+  return slash ? `/${slash.name}${slash.args ? ` ${slash.args}` : ""}` : text;
+}
+
+/** Do two entries belong to the same thread (main conversation, or the same subagent)? */
+function sameThread(a: SessionLogEntry, b: SessionLogEntry): boolean {
+  return Boolean(a.isSidechain) === Boolean(b.isSidechain) && a.agentId === b.agentId;
+}
+
+const SKILL_BODY_PREFIX = "Base directory for this skill:";
+
+/**
+ * The injected skill body that follows a slash-command prompt at `index`.
+ * Built-in commands (`/clear`, `/model`, …) use the same `<command-name>`
+ * markup but inject no skill, so this is what tells the two apart.
+ */
+function skillBodyAfter(entries: SessionLogEntry[], index: number): SessionLogEntry | undefined {
+  for (const next of entries.slice(index + 1)) {
+    if (!next.message) continue; // attachments, bookkeeping entries, …
+    if (!next.isMeta) return undefined;
+    if (next.invokedSkill || messageText(next).startsWith(SKILL_BODY_PREFIX)) return next;
+  }
+  return undefined;
+}
+
+/** What the Skill tool returns once the actual skill body is injected as a separate entry. */
+function isSkillLaunchNotice(text: string): boolean {
+  return /^Launching skill: \S+$/.test(text.trim());
+}
+
+/**
+ * Extract all skill invocations from a single JSONL session file: `Skill` tool
+ * calls made by Claude, and skills the user ran directly as a slash command
+ * (which never go through the `Skill` tool).
+ * For each invocation we also capture the prompt that preceded it
  * so we can show "why did this trigger".
  */
 export async function extractInvocationsFromFile(
@@ -234,12 +340,41 @@ export async function extractInvocationsFromFile(
     entries.push(entry);
   }
 
-  // Scan through entries looking for assistant messages that contain a Skill tool_use
+  // The injected skill body names the Skill call it belongs to. Index them up
+  // front: parallel calls interleave, so "the next entry" is not reliable.
+  const bodyByToolUseId = new Map<string, SessionLogEntry>();
+  for (const entry of entries) {
+    if (entry.isMeta && entry.sourceToolUseID) bodyByToolUseId.set(entry.sourceToolUseID, entry);
+  }
+
   for (let i = 0; i < entries.length; i++) {
     // biome-ignore lint/style/noNonNullAssertion: i is bounded by entries.length above.
     const entry = entries[i]!;
     if (!entry.message) continue;
     const msg = entry.message;
+
+    if (msg.role === "user") {
+      const prompt = promptText(entry);
+      const slash = prompt === undefined ? undefined : parseSlashCommand(messageText(entry));
+      const body = slash && skillBodyAfter(entries, i);
+      if (!slash || !body) continue;
+      const skillName = body.invokedSkill?.name ?? slash.name;
+      events.push({
+        id: slashEventId(skillName, entry.turnPromptId, entry.uuid ?? entry.timestamp),
+        timestamp: entry.timestamp,
+        sessionId: entry.sessionId ?? basename(filePath, ".jsonl"),
+        skillName,
+        skillArgs: slash.args,
+        source: "user",
+        triggerMessage: capture ? prompt?.slice(0, maxLen) : undefined,
+        injectedTokens: estimateTokens(messageText(body)),
+        cwd: entry.cwd,
+        gitBranch: entry.gitBranch,
+        recordedVia: "scan",
+      });
+      continue;
+    }
+
     if (msg.role !== "assistant") continue;
     if (typeof msg.content === "string") continue;
 
@@ -248,23 +383,12 @@ export async function extractInvocationsFromFile(
     );
     if (skillCalls.length === 0) continue;
 
-    // Find the most recent user message before this entry
+    // Find the most recent prompt before this entry
     let triggerMessage: string | undefined;
-    for (let j = i - 1; j >= 0; j--) {
+    for (let j = i - 1; j >= 0 && triggerMessage === undefined; j--) {
       // biome-ignore lint/style/noNonNullAssertion: j starts at i - 1 (i < entries.length from the outer loop) and only decreases while j >= 0, so it stays in bounds.
       const prev = entries[j]!;
-      if (!prev.message || prev.message.role !== "user") continue;
-      const content = prev.message.content;
-      if (typeof content === "string") {
-        triggerMessage = content.slice(0, maxLen);
-      } else {
-        const textBlocks = (content as ContentBlock[])
-          .filter((b) => b.type === "text")
-          .map((b) => (b as { type: "text"; text: string }).text)
-          .join(" ");
-        triggerMessage = textBlocks.slice(0, maxLen);
-      }
-      break;
+      if (sameThread(prev, entry)) triggerMessage = promptText(prev)?.slice(0, maxLen);
     }
 
     for (const call of skillCalls) {
@@ -293,9 +417,11 @@ export async function extractInvocationsFromFile(
       const isUserInvoked =
         explicitUserInvoked ?? slashCmdRe.test(triggerMessage?.trimStart() ?? "");
 
-      // Estimate injectedTokens from the tool_result that follows this call (#34).
-      // The next user message should contain a tool_result block with matching tool_use_id.
-      let injectedTokens: number | undefined;
+      // Estimate injectedTokens from the injected skill body, or — for logs
+      // that have no such entry — from the tool_result that follows this call (#34).
+      const body = bodyByToolUseId.get(call.id);
+      let injectedTokens = body ? estimateTokens(messageText(body)) : undefined;
+      let outcome: InvocationOutcome | undefined;
       for (let j = i + 1; j < Math.min(i + 4, entries.length); j++) {
         // biome-ignore lint/style/noNonNullAssertion: j < Math.min(i + 4, entries.length) guarantees j is in bounds.
         const next = entries[j]!;
@@ -314,7 +440,14 @@ export async function extractInvocationsFromFile(
                   .filter((b) => b.type === "text")
                   .map((b) => b.text ?? "")
                   .join("");
-          if (text) injectedTokens = estimateTokens(text);
+          outcome = result.is_error ? "error" : "ok";
+          if (
+            injectedTokens === undefined &&
+            text &&
+            !result.is_error &&
+            !isSkillLaunchNotice(text)
+          )
+            injectedTokens = estimateTokens(text);
           break;
         }
       }
@@ -331,6 +464,7 @@ export async function extractInvocationsFromFile(
         cwd: entry.cwd,
         gitBranch: entry.gitBranch,
         recordedVia: "scan",
+        outcome,
       });
     }
   }

@@ -33,6 +33,7 @@ src/
 │   ├── filter.ts     # EventFilter (--since/--skill/--grep etc.) and date/duration parsers
 │   ├── analyze.ts    # Auto-invocation diagnosis, period diffs, cost estimation, streak analysis
 │   ├── config.ts     # Read/write ~/.cc-skill-trace/{config.json,state.json}, getStoreDir()
+│   ├── event-id.ts   # Event IDs shared by hook and scan (tool_use id / slash_<prompt id>_<skill>)
 │   ├── utils.ts      # Small utility helpers like expandTilde
 │   └── providers/    # Multi-provider CLI support (#v3-multi-provider)
 │       ├── types.ts        # Provider interface, SkillDef, ProviderConfidence
@@ -70,14 +71,14 @@ src/
 
 ### Data flow
 
-1. `cc-skill-trace install` → Register PreToolUse + PostToolUse hooks in `~/.claude/settings.json` + copy `~/.claude/skills/skill-trace/SKILL.md`
+1. `cc-skill-trace install` → Register PreToolUse + PostToolUse (+ UserPromptExpansion where safe, see below) hooks in `~/.claude/settings.json` + copy `~/.claude/skills/skill-trace/SKILL.md`
 2. During Claude Code session, Skill tool is invoked → PreToolUse hook → `hook-capture` subprocess runs and appends event
 3. When Skill tool completes → PostToolUse hook → `hook-capture --post` appends outcome/durationMs to same event
 4. `hook-capture` always returns `{}` (non-blocking). stdin read has timeout and size limits
 5. `cc-skill-trace show` → Read events.jsonl and display **terminal dashboard**
 6. `/skill-trace` (inside Claude Code) → Claude follows SKILL.md instructions and runs `cc-skill-trace show --scan --terse`, then explains the results
 7. `cc-skill-trace report` → Read events.jsonl, generate HTML, open in browser. With `--watch`, serve it from a loopback `node:http` server instead: the page polls `/api/state` (a signature) and pulls `/api/data` only when it changed, re-rendering in place (#228)
-8. `cc-skill-trace scan` → Backfill by traversing `~/.claude/projects/**/*.jsonl`. Reconcile hook-originated events with `selectNewEvents` (session+skill+args+time window) to prevent double-registration. On a match, `enrichExistingEvents` backfills the existing event's `triggerMessage`/`source` via `updateEvent` (#223)
+8. `cc-skill-trace scan` → Backfill by traversing `~/.claude/projects/**/*.jsonl`. Reconcile hook-originated events with `selectNewEvents` (event ID, falling back to session+skill+args+time window) to prevent double-registration. On a match, `enrichExistingEvents` backfills gaps in the existing event via `updateEvents` (#223)
 
 ### Key design decisions
 
@@ -98,6 +99,18 @@ src/
 - `install`/`uninstall` identify hooks in settings.json by exact match of `hooks[].command` field (`isCcSkillTraceHook`). Never accidentally touch other tools' hooks
 - Override `~/.codex` and `~/.copilot` locations via `CC_CODEX_HOME` / `CC_COPILOT_HOME` environment variables (same pattern as `CC_PROJECTS_DIR`). `providers/codex.ts`/`copilot.ts` read these as **call-time functions** (`codexHome()`/`copilotHome()`) not module-level constants — because if they were constants, tests that swap `process.env` would not be properly sandboxed
 
+### Claude Code log and hook format (verified against real 2.0.30–2.1.358 output)
+
+Facts the parser and hooks depend on. Test fixtures that don't reproduce these shapes hid several bugs, so copy real log entries when adding tests.
+
+- **A skill the user runs as `/name` never produces a `Skill` tool_use.** It is logged as a user entry with `<command-name>` markup followed by an `isMeta` entry holding the skill body (`invokedSkill`, or text starting with "Base directory for this skill:"). Built-in commands use the same markup without a skill body. `context: fork` skills are logged as plain `/name` text and can only be captured by the hook
+- **Most `role: "user"` entries are not prompts** (tool results, `isMeta` context, compaction summaries, local command output). `promptText()` in `parser.ts` decides what counts as a trigger
+- **The Skill tool_result is only "Launching skill: X"**. The body is a separate `isMeta` entry linked by `sourceToolUseID`
+- **Subagents log to `<session>/subagents/**/*.jsonl`**, not to the main session file
+- **`--fork-session` copies history** into a new file with the same `uuid`/tool_use ids/`turnPromptId` but a new `sessionId` and `promptId`
+- **Event IDs**: hook payloads carry `tool_use_id` and `prompt_id`, equal to the log's tool_use id and `turnPromptId`. Both sides derive the same event ID from them (`core/event-id.ts`)
+- **Never register a hook event name an older Claude Code may not know.** Up to at least 2.1.100, one unknown key under `hooks` (even with an empty array) makes Claude Code silently ignore the whole settings.json, including permission rules. `UserPromptExpansion` is therefore gated by `MIN_VERSION_FOR_EXPANSION_HOOK` (`cli/hooks.ts`), never written to shared project settings, and `uninstall` deletes emptied keys
+
 ### Multi-provider skill invocation detection (#v3-multi-provider)
 
 - **Claude Code**: Has a dedicated `Skill` tool_use, so detection is certain (stable)
@@ -114,7 +127,7 @@ src/
 
 Events recorded via real-time hooks (`hook-capture`) do not include `triggerMessage` at the time they're captured — the PreToolUse hook payload never includes the immediately preceding user message (a permanent limitation).
 
-However, running `cc-skill-trace scan` re-discovers the same invocation from the session log, and `store.ts`'s `enrichExistingEvents` (#223) backfills the missing `triggerMessage` **onto the existing hook-captured event in place** (never as a new, duplicate row). `source` is similarly upgraded to `"user"` when the hook side is `"claude"` (unknown/default) and scan finds stronger evidence (e.g. Codex's explicit `$SkillName` mention, or Claude Code's slash-command detection). Only values are ever added — an existing value is never overwritten or downgraded (`"user"` → `"claude"`). In short: `hook-capture` alone permanently lacks `triggerMessage`, but running `scan` afterward backfills it.
+However, running `cc-skill-trace scan` re-discovers the same invocation from the session log, and `store.ts`'s `enrichExistingEvents` (#223) backfills the missing `triggerMessage` **onto the existing hook-captured event in place** (never as a new, duplicate row). `source` is similarly upgraded to `"user"` when the hook side is `"claude"` (unknown/default) and scan finds stronger evidence (e.g. Codex's explicit `$SkillName` mention, or Claude Code's slash-command detection). `injectedTokens` and `gitBranch` are backfilled the same way. A real value is never overwritten or downgraded (`"user"` → `"claude"`); only the empty triggers and launch-notice token counts that 3.0 and earlier stored are replaced. In short: `hook-capture` alone permanently lacks `triggerMessage`, but running `scan` afterward backfills it.
 
 ### Claude Code plugin distribution
 

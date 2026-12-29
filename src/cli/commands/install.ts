@@ -10,10 +10,15 @@ import { ALL_PROVIDER_IDS, getProvider } from "../../core/providers/index.js";
 import { checkStore, readEvents, repairStore } from "../../core/store.js";
 import type { ProviderId } from "../../core/types.js";
 import { VERSION } from "../context.js";
-import { confirm, fail, isClaudeCodeRunning, vlog } from "../ui.js";
+import { claudeCodeVersion, confirm, fail, isClaudeCodeRunning, vlog } from "../ui.js";
 import { parseProviderOpt } from "../options.js";
 import { writeSettingsAtomic } from "../atomic-write.js";
-import { CC_HOOK_COMMAND, isCcSkillTraceHook } from "../hooks.js";
+import {
+  CC_HOOK_COMMAND,
+  isCcSkillTraceHook,
+  MIN_VERSION_FOR_EXPANSION_HOOK,
+  supportsExpansionHook,
+} from "../hooks.js";
 import { computeSkillMdStale, normalizeSkillMd, skillMdChanged } from "../skill-md.js";
 import type { ReadResult } from "../skill-md.js";
 
@@ -24,21 +29,50 @@ export function settingsPathFor(project: boolean, provider: ProviderId = "claude
   return getProvider(provider).hookInfo(project).settingsPath;
 }
 
+interface HookSpec {
+  event: "PreToolUse" | "PostToolUse" | "UserPromptExpansion";
+  command: string;
+  matcher: string;
+}
+
 /**
  * The hook matcher and command suffix differ by provider: Claude Code has a
  * dedicated `Skill` tool to match on; Codex/Copilot have no such tool, so we
  * match every tool call (`"*"`) and let hook-capture itself decide whether
  * the call touched a known SKILL.md (#v3-multi-provider).
  */
-function hookSpecsFor(
-  provider: ProviderId
-): Array<{ event: "PreToolUse" | "PostToolUse"; command: string; matcher: string }> {
+function hookSpecsFor(provider: ProviderId): HookSpec[] {
   const matcher = provider === "claude-code" ? "Skill" : "*";
   const suffix = provider === "claude-code" ? "" : ` --provider ${provider}`;
   return [
     { event: "PreToolUse", command: `${CC_HOOK_COMMAND}${suffix}`, matcher },
     { event: "PostToolUse", command: `${CC_HOOK_COMMAND} --post${suffix}`, matcher },
   ];
+}
+
+/** Reports skills the user runs as `/name`, which never reach the `Skill` tool. */
+const EXPANSION_HOOK: HookSpec = {
+  event: "UserPromptExpansion",
+  command: CC_HOOK_COMMAND,
+  matcher: "*",
+};
+
+/**
+ * Why the slash-command hook can't be registered here, or undefined when it can
+ * (see {@link MIN_VERSION_FOR_EXPANSION_HOOK} for what goes wrong otherwise).
+ */
+function expansionHookBlocker(project: boolean): string | undefined {
+  if (project) {
+    return (
+      "project settings are shared, and Claude Code before " +
+      `${MIN_VERSION_FOR_EXPANSION_HOOK} ignores the whole file if it contains this hook`
+    );
+  }
+  const version = claudeCodeVersion();
+  if (supportsExpansionHook(version)) return undefined;
+  return version
+    ? `needs Claude Code ${MIN_VERSION_FOR_EXPANSION_HOOK} or later (found ${version})`
+    : "could not determine the Claude Code version (is `claude` on your PATH?)";
 }
 
 export const installedSkillMdPath = join(homedir(), ".claude", "skills", "skill-trace", "SKILL.md");
@@ -170,7 +204,10 @@ function removeOurHooks(settings: Settings): number {
       if (filtered.length > 0) kept.push({ ...entry, hooks: filtered });
       // entries whose hooks were all ours are dropped
     }
-    hooks[event] = kept;
+    // Don't leave an empty key behind: older Claude Code versions reject the
+    // whole file over an event name they don't know, even with no hooks in it.
+    if (kept.length === 0 && entries.length > 0) delete hooks[event];
+    else hooks[event] = kept;
   }
   settings.hooks = hooks;
   return removed;
@@ -186,6 +223,9 @@ async function runInstall(opts: {
 }): Promise<void> {
   const provider = opts.provider ?? "claude-code";
   const specs = hookSpecsFor(provider);
+  const expansionBlocker =
+    provider === "claude-code" ? expansionHookBlocker(Boolean(opts.project)) : undefined;
+  if (provider === "claude-code" && !expansionBlocker) specs.push(EXPANSION_HOOK);
   const settingsPath = settingsPathFor(Boolean(opts.project), provider);
   const { settings, corrupt } = await readSettingsSafe(settingsPath);
   if (corrupt) corruptSettingsError(settingsPath);
@@ -253,6 +293,14 @@ async function runInstall(opts: {
       changed = true;
       console.log(chalk.green(`✓  ${spec.event} hook installed → ${settingsPath}`));
     }
+  }
+  if (expansionBlocker) {
+    console.log(chalk.yellow(`⚠  Skipped the ${EXPANSION_HOOK.event} hook: ${expansionBlocker}.`));
+    console.log(
+      chalk.gray(
+        "  Skills you run as /name won't be captured live — `cc-skill-trace scan` still picks them up."
+      )
+    );
   }
   if (changed) {
     await writeSettingsAtomic(settingsPath, settings);
@@ -368,10 +416,10 @@ async function runStatus(): Promise<void> {
     if (count > 0) console.log(chalk.gray(`    ${id.padEnd(11)} ${count}`));
   }
   console.log(
-    `  hook (global)      pre: ${yn(hookRegistered(globalSettings.settings, "PreToolUse"))}  post: ${yn(hookRegistered(globalSettings.settings, "PostToolUse"))}`
+    `  hook (global)      pre: ${yn(hookRegistered(globalSettings.settings, "PreToolUse"))}  post: ${yn(hookRegistered(globalSettings.settings, "PostToolUse"))}  slash: ${yn(hookRegistered(globalSettings.settings, EXPANSION_HOOK.event))}`
   );
   console.log(
-    `  hook (project)     pre: ${yn(hookRegistered(projectSettings.settings, "PreToolUse"))}  post: ${yn(hookRegistered(projectSettings.settings, "PostToolUse"))}`
+    `  hook (project)     pre: ${yn(hookRegistered(projectSettings.settings, "PreToolUse"))}  post: ${yn(hookRegistered(projectSettings.settings, "PostToolUse"))}  slash: ${yn(hookRegistered(projectSettings.settings, EXPANSION_HOOK.event))}`
   );
   for (const id of ["codex", "copilot"] as const) {
     const settingsPath = settingsPathFor(false, id);
@@ -422,6 +470,7 @@ async function runDoctor(opts: { checkStore?: boolean; fixStore?: boolean }): Pr
     else bad(`Node.js ${process.version} — requires >= 18`);
 
     // settings.json
+    const claudeVersion = claudeCodeVersion();
     for (const scope of [false, true]) {
       const path = settingsPathFor(scope);
       const res = await readSettingsSafe(path);
@@ -437,6 +486,17 @@ async function runDoctor(opts: { checkStore?: boolean; fixStore?: boolean }): Pr
         if (pre && !post)
           warn(
             `${label} PostToolUse hook not registered — outcomes won't be recorded (re-run install)`
+          );
+        const supported = supportsExpansionHook(claudeVersion);
+        if (hookRegistered(res.settings, EXPANSION_HOOK.event)) {
+          if (claudeVersion && !supported)
+            bad(
+              `${label} ${EXPANSION_HOOK.event} hook makes Claude Code ${claudeVersion} ignore all of ${path} — update Claude Code, or run: cc-skill-trace uninstall && cc-skill-trace install`
+            );
+          else ok(`${label} ${EXPANSION_HOOK.event} hook registered`);
+        } else if (pre && !scope && supported)
+          warn(
+            `${label} ${EXPANSION_HOOK.event} hook not registered — skills run as /name are only found by scan (re-run install)`
           );
       }
     }

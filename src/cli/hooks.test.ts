@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { isCcSkillTraceHook, CC_HOOK_COMMAND } from "./hooks.js";
+import { isCcSkillTraceHook, CC_HOOK_COMMAND, supportsExpansionHook } from "./hooks.js";
 
 describe("isCcSkillTraceHook", () => {
   it("matches the hook entry install registers", () => {
@@ -45,5 +45,14 @@ describe("isCcSkillTraceHook", () => {
     assert.equal(isCcSkillTraceHook({}), false);
     assert.equal(isCcSkillTraceHook({ hooks: "not-an-array" }), false);
     assert.equal(isCcSkillTraceHook({ hooks: [null, 42, {}] }), false);
+  });
+});
+
+describe("supportsExpansionHook", () => {
+  it("only accepts versions known to tolerate the hook", () => {
+    for (const v of ["2.1.110", "2.1.358", "2.2.0", "3.0.0"]) assert.equal(supportsExpansionHook(v), true, v);
+    for (const v of ["1.0.128", "2.0.30", "2.1.63", "2.1.100", undefined]) {
+      assert.equal(supportsExpansionHook(v), false, String(v));
+    }
   });
 });

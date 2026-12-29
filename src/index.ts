@@ -13,6 +13,7 @@ export {
   clearEvents,
   pruneEvents,
   updateEvent,
+  updateEvents,
   mergeStores,
   mergeEventSources,
   readEventSource,
