@@ -19,6 +19,7 @@ import { registerMergeCommand } from "./commands/merge.js";
 import { registerScanCommand } from "./commands/scan.js";
 import { registerShowCommand } from "./commands/show.js";
 import { registerStatsCommands } from "./commands/stats.js";
+import { registerUnusedCommand } from "./commands/unused.js";
 import { getConfig, VERSION } from "./context.js";
 import { configureRender } from "./format.js";
 import { setupColors, setVerbose, vlog } from "./ui.js";
@@ -47,6 +48,7 @@ program
 registerShowCommand(program);
 registerScanCommand(program);
 registerStatsCommands(program);
+registerUnusedCommand(program);
 registerExportCommands(program);
 registerMergeCommand(program);
 registerInstallCommands(program);

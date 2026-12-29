@@ -16,6 +16,8 @@ Re-run `cc-skill-trace install` to add the new slash-command hook, then run a fu
 - `npm test` finds the test files itself; before, one missing from the list in `package.json` was silently skipped
 
 ### Added
+- `unused` — lists the skills Claude Code describes to the model in every session although they never fire, or only when you run them as `/name`, with their token cost. `--overrides` prints a `skillOverrides` setting that stops listing them. It reads the session logs directly, so it needs neither `install` nor `scan` (Claude Code 2.1.94 or later)
+- Public API: `extractAllSkillListings`, `findUnusedSkills` and related helpers
 - Skills you run as `/name` are now captured live, through Claude Code's `UserPromptExpansion` hook. `install` only registers it in your global settings and only for Claude Code 2.1.110 or later: older versions (verified up to 2.1.100) silently ignore the *entire* `settings.json`, permission rules included, when it contains a hook event they don't know. Without the hook, `scan` still finds these invocations. `doctor` and `status` report its state
 - `scan` reads subagent logs (`<session>/subagents/**`), so skills invoked inside a subagent are no longer missed
 - `scan` records the outcome (`ok`/`error`) of `Skill` calls, and backfills `injectedTokens` and `gitBranch` onto hook-captured events, so `stats --cost` and the per-branch report also cover live-captured data

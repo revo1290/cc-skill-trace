@@ -128,20 +128,32 @@ export async function isClaudeSessionFile(filePath: string): Promise<boolean> {
   }
 }
 
-async function* readJsonlFile(filePath: string): AsyncGenerator<SessionLogEntry> {
+/**
+ * Yield the entries of a JSONL file, skipping malformed lines. With `containing`,
+ * lines without that text are skipped before the comparatively slow JSON.parse.
+ */
+export async function* readJsonlFile(
+  filePath: string,
+  containing?: string
+): AsyncGenerator<SessionLogEntry> {
   const rl = createInterface({
     input: createReadStream(filePath, { encoding: "utf-8" }),
     crlfDelay: Infinity,
   });
   for await (const line of rl) {
     const trimmed = line.trim();
-    if (!trimmed) continue;
+    if (!trimmed || (containing && !trimmed.includes(containing))) continue;
     try {
       yield JSON.parse(trimmed) as SessionLogEntry;
     } catch {
       // skip malformed lines
     }
   }
+}
+
+/** How many session files to read in parallel (`CC_SCAN_CONCURRENCY`, default 8). */
+export function scanConcurrency(): number {
+  return Math.max(1, parseInt(process.env.CC_SCAN_CONCURRENCY ?? "8", 10) || 8);
 }
 
 /** One discovered Claude Code session file. */
@@ -512,8 +524,7 @@ export async function extractAllInvocations(
   const allEvents: SkillInvocationEvent[] = [];
   let done = 0;
 
-  const concurrency = Math.max(1, parseInt(process.env.CC_SCAN_CONCURRENCY ?? "8", 10) || 8);
-  await mapWithLimit(files, concurrency, async (file) => {
+  await mapWithLimit(files, scanConcurrency(), async (file) => {
     try {
       const events = await extractInvocationsFromFile(file, opts);
       for (const ev of events) {

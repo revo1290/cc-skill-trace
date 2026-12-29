@@ -203,8 +203,40 @@ cc-skill-trace replay <session-id>       # step through one session's invocation
 cc-skill-trace list-skills               # unique skills + auto/user counts (alias: ls)
 cc-skill-trace ls --sort auto            # sort by auto-trigger rate instead of count
 cc-skill-trace diagnose                  # flag skills that look like they're over-triggering
+cc-skill-trace unused                    # skills that cost context in every session but never fire
 cc-skill-trace check --max-auto-rate 80  # CI gate: exit 1 if the threshold is exceeded
 ```
+
+#### Unused skills (`unused`)
+
+At the start of every session, Claude Code tells the model the name and description of each available skill, whether or not you ever use it. `unused` compares those listings with what was actually invoked:
+
+```
+  Your latest session told Claude about 101 skills (~7.5k tokens of context)
+  96 of them never fired (~7.1k tokens, 95%)
+  3 skills you do use had the description cut short or left out
+  Based on 42 sessions since 2026-11-30
+
+  Never fired                 tokens  sessions  last listed
+  figma:* (17 skills)          ~1.1k        42  2026-12-29
+  dataviz                       ~364        42  2026-12-29
+
+  Only run by you             tokens  sessions  last listed
+  /deploy (9x)                   ~58        42  2026-12-29
+```
+
+```bash
+cc-skill-trace unused --since 30d        # only recent sessions
+cc-skill-trace unused --cwd ~/work/api   # only one project
+cc-skill-trace unused --min-sessions 5   # ignore skills you only just installed
+cc-skill-trace unused --overrides        # settings snippet that stops listing them
+cc-skill-trace unused --json
+```
+
+- It reads the session logs directly, so `npx cc-skill-trace unused` works without `install` or `scan`, and it never changes anything.
+- Unused skills can also hurt the ones you do use: Claude Code limits the size of the listing (1% of the context window by default) and shortens or drops descriptions to stay within it, yet the description is what Claude goes by when it picks a skill.
+- **Standalone skills:** `--overrides` prints a [`skillOverrides`](https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings) setting (Claude Code 2.1.129 or later) that hides them from the model while `/name` keeps working. **Plugin skills** ignore that setting; disable the plugin with `/plugin` instead.
+- Claude Code only, 2.1.94 or later (older versions don't log the listing); Codex and Copilot aren't supported. Token counts are estimates. Skills with `context: fork` that you run as `/name` are only recognised if the capture hook is installed.
 
 ### Statistics
 

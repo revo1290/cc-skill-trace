@@ -2,10 +2,11 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   buildStats, renderDashboard, renderCompact, vlen,
-  renderStats, renderDiagnose, renderDiff, renderGroupBySession,
+  renderStats, renderDiagnose, renderDiff, renderGroupBySession, renderUnused,
   configureRender, displayName, sortStats,
 } from "./format.js";
 import type { SkillInvocationEvent } from "../core/types.js";
+import { findUnusedSkills } from "../core/unused.js";
 
 function makeEvent(overrides: Partial<SkillInvocationEvent> = {}): SkillInvocationEvent {
   return {
@@ -185,6 +186,41 @@ describe("renderDiagnose (#41)", () => {
     const out = renderDiagnose(events);
     assert.ok(out.includes("noisy"));
     assert.ok(out.includes("HIGH"));
+  });
+});
+
+describe("renderUnused", () => {
+  const listing = (names: string[], sessionId = "s") => ({
+    sessionId, timestamp: "2026-12-01T10:00:00.000Z", cwd: "/repo",
+    skills: names.map((name) => ({ name, tokens: 700, truncated: true })),
+  });
+
+  it("explains itself when the logs have no listing", () => {
+    assert.ok(renderUnused(findUnusedSkills([], [])).includes("since version 2.1.94"));
+  });
+
+  it("collapses a wholly unused plugin but lists the skills of a partly used one", () => {
+    const out = renderUnused(findUnusedSkills(
+      [listing(["idle:a", "idle:b", "part:a", "part:b", "solo"])], [makeEvent({ skillName: "part:a" })],
+    ));
+    assert.match(out, /idle:\* \(2 skills\)\s+~1\.4k/);
+    assert.match(out, /part:b\s+~700/);
+    assert.ok(!out.includes("part:*"));
+    assert.ok(out.includes("1 skill you do use had the description cut short or left out"));
+    assert.ok(out.includes("little to go on"));
+    assert.ok(out.includes("--overrides") && out.includes("/plugin"));
+  });
+
+  it("only gives the advice that applies", () => {
+    const out = renderUnused(findUnusedSkills([listing(["p:a"])], []));
+    assert.ok(!out.includes("--overrides"), "skillOverrides has no effect on plugin skills");
+  });
+
+  it("doesn't claim success when --min-sessions hid the unused skills", () => {
+    const report = (minSessions: number) => findUnusedSkills([listing(["a"])], [], { minSessions });
+    assert.ok(renderUnused(report(2)).includes("--min-sessions"));
+    assert.ok(renderUnused(findUnusedSkills([listing(["a"])], [makeEvent({ skillName: "a" })]))
+      .includes("No unused skills"));
   });
 });
 
